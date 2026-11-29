@@ -39,6 +39,8 @@ const (
 
 // Plugin implements the scafctl ProviderPlugin interface.
 type Plugin struct {
+	// Host CLI binary name from ConfigureProvider (sanitized; defaults to scafctl).
+	binaryName string
 	// Static credentials from ConfigureProvider settings.
 	registry    string
 	username    string
@@ -462,6 +464,8 @@ func (p *Plugin) ConfigureProvider(_ context.Context, providerName string, cfg s
 	if providerName != ProviderName {
 		return fmt.Errorf("unknown provider: %s", providerName)
 	}
+
+	p.binaryName = sanitizeBinaryName(cfg.BinaryName)
 
 	if cfg.Settings == nil {
 		return nil

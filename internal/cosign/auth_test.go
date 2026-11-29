@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	sdkplugin "github.com/oakwood-commons/scafctl-plugin-sdk/plugin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,12 +46,12 @@ func TestStaticKeychain_EmptyRegistry(t *testing.T) {
 }
 
 func TestBuildKeychain_WithCredentials(t *testing.T) {
-	kc := buildKeychain(context.Background(), "ghcr.io", "user", "token", "", "")
+	kc := buildKeychain(context.Background(), "mycli", "ghcr.io", "user", "token", "", "")
 	assert.NotNil(t, kc)
 }
 
 func TestBuildKeychain_WithoutCredentials(t *testing.T) {
-	kc := buildKeychain(context.Background(), "", "", "", "", "")
+	kc := buildKeychain(context.Background(), "", "", "", "", "", "")
 	assert.NotNil(t, kc)
 }
 
@@ -217,13 +219,144 @@ func TestConfigPath_XDGOverride(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", "/custom/config")
 	path := configPath("scafctl", "registries.json")
 	assert.Equal(t, filepath.Join("/custom/config", "scafctl", "registries.json"), path)
+
+	// Unsafe appName is sanitized to scafctl under the base root.
+	assert.Equal(t, filepath.Join("/custom/config", "scafctl", "registries.json"), configPath("../evil", "registries.json"))
+
+	// Escaping base via filename is rejected by the prefix guard.
+	assert.Empty(t, configPath("mycli", "../../etc/passwd"))
+}
+
+func TestSanitizeBinaryName_AndCandidates(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+		apps  []string
+	}{
+		{input: "", want: "scafctl", apps: []string{"scafctl"}},
+		{input: "   ", want: "scafctl", apps: []string{"scafctl"}},
+		{input: "scafctl", want: "scafctl", apps: []string{"scafctl"}},
+		{input: "mycli", want: "mycli", apps: []string{"mycli", "scafctl"}},
+		{input: "  my_cli-2.0  ", want: "my_cli-2.0", apps: []string{"my_cli-2.0", "scafctl"}},
+		{input: "../evil", want: "scafctl", apps: []string{"scafctl"}},
+		{input: "a/b", want: "scafctl", apps: []string{"scafctl"}},
+		{input: `a\b`, want: "scafctl", apps: []string{"scafctl"}},
+		{input: "..", want: "scafctl", apps: []string{"scafctl"}},
+		{input: "foo..bar", want: "scafctl", apps: []string{"scafctl"}},
+		{input: ".hidden", want: "scafctl", apps: []string{"scafctl"}},
+		{input: "-flag", want: "scafctl", apps: []string{"scafctl"}},
+		{input: "bad$char", want: "scafctl", apps: []string{"scafctl"}},
+		{input: strings.Repeat("x", 64), want: strings.Repeat("x", 64), apps: []string{strings.Repeat("x", 64), "scafctl"}},
+		{input: strings.Repeat("x", 65), want: "scafctl", apps: []string{"scafctl"}},
+	}
+
+	for _, tt := range tests {
+		assert.Equal(t, tt.want, sanitizeBinaryName(tt.input), "sanitizeBinaryName(%q)", tt.input)
+		assert.Equal(t, tt.apps, candidateConfigApps(tt.input), "candidateConfigApps(%q)", tt.input)
+	}
+}
+
+func TestScafctlKeychain_EmbedderBinaryName(t *testing.T) {
+	writeAuthFixture := func(t *testing.T, configHome, app string, credsByRegistry map[string][2]string) {
+		t.Helper()
+		appDir := filepath.Join(configHome, app)
+		require.NoError(t, os.MkdirAll(appDir, 0o750))
+
+		authFile := filepath.Join(appDir, "auth.json")
+		auths := make(map[string]dockerAuth, len(credsByRegistry))
+		entries := make(map[string]registryEntry, len(credsByRegistry))
+		for reg, pair := range credsByRegistry {
+			creds := base64.StdEncoding.EncodeToString([]byte(pair[0] + ":" + pair[1]))
+			auths[reg] = dockerAuth{Auth: creds}
+			entries[reg] = registryEntry{Username: pair[0], ContainerAuthFile: authFile}
+		}
+
+		dcData, err := json.Marshal(dockerConfig{Auths: auths})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(authFile, dcData, 0o600))
+
+		rcData, err := json.Marshal(registriesConfig{Registries: entries})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(appDir, "registries.json"), rcData, 0o600))
+	}
+
+	t.Run("prefers embedder registries.json and falls back per-registry to scafctl", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", tmpDir)
+		t.Setenv("HOME", tmpDir)
+		t.Setenv("USERPROFILE", tmpDir)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+
+		writeAuthFixture(t, tmpDir, "mycli", map[string][2]string{
+			"ghcr.io": {"mycli-user", "mycli-token"},
+		})
+		writeAuthFixture(t, tmpDir, "scafctl", map[string][2]string{
+			"ghcr.io":            {"scafctl-user", "scafctl-token"},
+			"harbor.example.com": {"shared-user", "shared-token"},
+		})
+
+		p := &Plugin{}
+		require.NoError(t, p.ConfigureProvider(context.Background(), ProviderName, sdkplugin.ProviderConfig{
+			BinaryName: "mycli",
+		}))
+		kc := p.getKeychain(context.Background())
+
+		reg, err := name.NewRegistry("ghcr.io")
+		require.NoError(t, err)
+		auth, err := kc.Resolve(reg)
+		require.NoError(t, err)
+		authCfg, err := auth.Authorization()
+		require.NoError(t, err)
+		assert.Equal(t, "mycli-user", authCfg.Username)
+		assert.Equal(t, "mycli-token", authCfg.Password)
+
+		fallbackReg, err := name.NewRegistry("harbor.example.com")
+		require.NoError(t, err)
+		fallbackAuth, err := kc.Resolve(fallbackReg)
+		require.NoError(t, err)
+		fallbackCfg, err := fallbackAuth.Authorization()
+		require.NoError(t, err)
+		assert.Equal(t, "shared-user", fallbackCfg.Username)
+		assert.Equal(t, "shared-token", fallbackCfg.Password)
+
+		cfg, err := loadRegistriesConfig("mycli")
+		require.NoError(t, err)
+		assert.Equal(t, "mycli-user", cfg.Registries["ghcr.io"].Username)
+		assert.Equal(t, "shared-user", cfg.Registries["harbor.example.com"].Username)
+	})
+
+	t.Run("falls back to scafctl registries.json when embedder config is absent", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", tmpDir)
+		t.Setenv("HOME", tmpDir)
+		t.Setenv("USERPROFILE", tmpDir)
+		t.Setenv("XDG_RUNTIME_DIR", "")
+
+		writeAuthFixture(t, tmpDir, "scafctl", map[string][2]string{
+			"ghcr.io": {"scafctl-user", "scafctl-token"},
+		})
+
+		kc := &scafctlKeychain{binaryName: "mycli"}
+		reg, err := name.NewRegistry("ghcr.io")
+		require.NoError(t, err)
+		auth, err := kc.Resolve(reg)
+		require.NoError(t, err)
+		authCfg, err := auth.Authorization()
+		require.NoError(t, err)
+		assert.Equal(t, "scafctl-user", authCfg.Username)
+		assert.Equal(t, "scafctl-token", authCfg.Password)
+
+		cfg, err := loadRegistriesConfig("mycli")
+		require.NoError(t, err)
+		assert.Equal(t, "scafctl-user", cfg.Registries["ghcr.io"].Username)
+	})
 }
 
 func TestLookupRegistryHandler(t *testing.T) {
 	// Create a temp dir with a config.yaml containing customOAuth2 entries.
 	tmpDir := t.TempDir()
-	cldctlDir := filepath.Join(tmpDir, "cldctl")
-	require.NoError(t, os.MkdirAll(cldctlDir, 0o750))
+	scafctlDir := filepath.Join(tmpDir, "scafctl")
+	require.NoError(t, os.MkdirAll(scafctlDir, 0o750))
 
 	configYAML := `auth:
   customOAuth2:
@@ -234,50 +367,134 @@ func TestLookupRegistryHandler(t *testing.T) {
       registry: harbor.example.com
       registryUsername: robot$ci
 `
-	require.NoError(t, os.WriteFile(filepath.Join(cldctlDir, "config.yaml"), []byte(configYAML), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(scafctlDir, "config.yaml"), []byte(configYAML), 0o600))
 
 	// Point configPath to our temp dir.
 	t.Setenv("XDG_CONFIG_HOME", tmpDir)
 
 	t.Run("known enterprise registry", func(t *testing.T) {
-		mapping := lookupRegistryHandler("registry.acme.com")
+		mapping := lookupRegistryHandler("scafctl", "registry.acme.com")
 		require.NotNil(t, mapping)
 		assert.Equal(t, "acme-quay", mapping.Handler)
 		assert.Equal(t, "$oauthtoken", mapping.Username)
 	})
 
 	t.Run("second custom registry", func(t *testing.T) {
-		mapping := lookupRegistryHandler("harbor.example.com")
+		mapping := lookupRegistryHandler("scafctl", "harbor.example.com")
 		require.NotNil(t, mapping)
 		assert.Equal(t, "corp-harbor", mapping.Handler)
 		assert.Equal(t, "robot$ci", mapping.Username)
 	})
 
 	t.Run("unknown registry returns nil", func(t *testing.T) {
-		mapping := lookupRegistryHandler("unknown.example.com")
+		mapping := lookupRegistryHandler("scafctl", "unknown.example.com")
 		assert.Nil(t, mapping)
 	})
 
 	t.Run("well-known registry not in customOAuth2 returns nil", func(t *testing.T) {
-		mapping := lookupRegistryHandler("ghcr.io")
+		mapping := lookupRegistryHandler("scafctl", "ghcr.io")
 		assert.Nil(t, mapping)
+	})
+}
+
+func TestLookupRegistryHandler_EmbedderBinaryName(t *testing.T) {
+	t.Run("prefers embedder config.yaml and falls back per-registry to scafctl", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", tmpDir)
+
+		mycliDir := filepath.Join(tmpDir, "mycli")
+		require.NoError(t, os.MkdirAll(mycliDir, 0o750))
+		mycliYAML := `auth:
+  customOAuth2:
+    - name: mycli-quay
+      registry: registry.acme.com
+      registryUsername: mycli-bot
+`
+		require.NoError(t, os.WriteFile(filepath.Join(mycliDir, "config.yaml"), []byte(mycliYAML), 0o600))
+
+		scafctlDir := filepath.Join(tmpDir, "scafctl")
+		require.NoError(t, os.MkdirAll(scafctlDir, 0o750))
+		scafctlYAML := `auth:
+  customOAuth2:
+    - name: scafctl-quay
+      registry: registry.acme.com
+      registryUsername: scafctl-bot
+    - name: shared-harbor
+      registry: harbor.example.com
+      registryUsername: robot$ci
+`
+		require.NoError(t, os.WriteFile(filepath.Join(scafctlDir, "config.yaml"), []byte(scafctlYAML), 0o600))
+
+		mapping := lookupRegistryHandler("mycli", "registry.acme.com")
+		require.NotNil(t, mapping)
+		assert.Equal(t, "mycli-quay", mapping.Handler)
+		assert.Equal(t, "mycli-bot", mapping.Username)
+
+		fallbackMapping := lookupRegistryHandler("mycli", "harbor.example.com")
+		require.NotNil(t, fallbackMapping)
+		assert.Equal(t, "shared-harbor", fallbackMapping.Handler)
+		assert.Equal(t, "robot$ci", fallbackMapping.Username)
+	})
+
+	t.Run("falls back to scafctl config.yaml when embedder config is absent", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("XDG_CONFIG_HOME", tmpDir)
+
+		scafctlDir := filepath.Join(tmpDir, "scafctl")
+		require.NoError(t, os.MkdirAll(scafctlDir, 0o750))
+		scafctlYAML := `auth:
+  customOAuth2:
+    - name: acme-quay
+      registry: registry.acme.com
+      registryUsername: $oauthtoken
+`
+		require.NoError(t, os.WriteFile(filepath.Join(scafctlDir, "config.yaml"), []byte(scafctlYAML), 0o600))
+
+		mapping := lookupRegistryHandler("mycli", "registry.acme.com")
+		require.NotNil(t, mapping)
+		assert.Equal(t, "acme-quay", mapping.Handler)
+		assert.Equal(t, "$oauthtoken", mapping.Username)
 	})
 }
 
 func TestLookupRegistryHandler_NoConfig(t *testing.T) {
 	// Point to an empty temp dir — no config.yaml exists.
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	mapping := lookupRegistryHandler("registry.acme.com")
+	mapping := lookupRegistryHandler("mycli", "registry.acme.com")
 	assert.Nil(t, mapping)
 }
 
 func TestLookupRegistryHandler_MalformedYAML(t *testing.T) {
 	tmpDir := t.TempDir()
-	cldctlDir := filepath.Join(tmpDir, "cldctl")
-	require.NoError(t, os.MkdirAll(cldctlDir, 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(cldctlDir, "config.yaml"), []byte("not: [valid: yaml:"), 0o600))
+	scafctlDir := filepath.Join(tmpDir, "scafctl")
+	require.NoError(t, os.MkdirAll(scafctlDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(scafctlDir, "config.yaml"), []byte("not: [valid: yaml:"), 0o600))
 
 	t.Setenv("XDG_CONFIG_HOME", tmpDir)
-	mapping := lookupRegistryHandler("registry.acme.com")
+	mapping := lookupRegistryHandler("scafctl", "registry.acme.com")
 	assert.Nil(t, mapping)
+}
+
+func TestLoadRegistriesConfig_InvalidOrEmpty(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{name: "malformed json", content: "{not-valid-json"},
+		{name: "empty registries", content: `{"registries":{}}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			scafctlDir := filepath.Join(tmpDir, "scafctl")
+			require.NoError(t, os.MkdirAll(scafctlDir, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(scafctlDir, "registries.json"), []byte(tt.content), 0o600))
+
+			t.Setenv("XDG_CONFIG_HOME", tmpDir)
+			cfg, err := loadRegistriesConfig("scafctl")
+			require.Error(t, err)
+			assert.Nil(t, cfg)
+		})
+	}
 }
