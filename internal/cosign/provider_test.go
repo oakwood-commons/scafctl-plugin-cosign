@@ -77,20 +77,41 @@ func TestExecuteProvider_UnknownOperation(t *testing.T) {
 }
 
 func TestConfigureProvider(t *testing.T) {
-	p := &Plugin{}
-
 	t.Run("unknown provider", func(t *testing.T) {
+		p := &Plugin{}
 		err := p.ConfigureProvider(context.Background(), "unknown", sdkplugin.ProviderConfig{})
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "unknown provider")
 	})
 
-	t.Run("empty settings", func(t *testing.T) {
+	t.Run("empty settings defaults binaryName to scafctl", func(t *testing.T) {
+		p := &Plugin{}
 		require.NoError(t, p.ConfigureProvider(context.Background(), ProviderName, sdkplugin.ProviderConfig{}))
+		assert.Equal(t, defaultBinaryName, p.binaryName)
 		assert.Empty(t, p.registry)
 	})
 
-	t.Run("reads known settings", func(t *testing.T) {
+	t.Run("stores embedder binaryName when settings is nil", func(t *testing.T) {
+		p := &Plugin{}
+		require.NoError(t, p.ConfigureProvider(context.Background(), ProviderName, sdkplugin.ProviderConfig{
+			BinaryName: "mycli",
+		}))
+		assert.Equal(t, "mycli", p.binaryName)
+		assert.Empty(t, p.registry)
+	})
+
+	t.Run("sanitizes unsafe binaryName values to scafctl", func(t *testing.T) {
+		for _, unsafe := range []string{"", "   ", "../evil", "a/b", `a\b`, ".hidden", "-flag", "foo..bar", strings.Repeat("a", 65)} {
+			p := &Plugin{}
+			require.NoError(t, p.ConfigureProvider(context.Background(), ProviderName, sdkplugin.ProviderConfig{
+				BinaryName: unsafe,
+			}))
+			assert.Equal(t, defaultBinaryName, p.binaryName, "input %q", unsafe)
+		}
+	})
+
+	t.Run("reads known settings and binaryName", func(t *testing.T) {
+		p := &Plugin{}
 		settings := map[string]json.RawMessage{
 			"registry":     json.RawMessage(`"ghcr.io"`),
 			"username":     json.RawMessage(`"user"`),
@@ -99,7 +120,11 @@ func TestConfigureProvider(t *testing.T) {
 			"scope":        json.RawMessage(`"read:packages"`),
 			"insecure":     json.RawMessage(`true`),
 		}
-		require.NoError(t, p.ConfigureProvider(context.Background(), ProviderName, sdkplugin.ProviderConfig{Settings: settings}))
+		require.NoError(t, p.ConfigureProvider(context.Background(), ProviderName, sdkplugin.ProviderConfig{
+			BinaryName: "mycli",
+			Settings:   settings,
+		}))
+		assert.Equal(t, "mycli", p.binaryName)
 		assert.Equal(t, "ghcr.io", p.registry)
 		assert.Equal(t, "user", p.username)
 		assert.Equal(t, "pass", p.password)

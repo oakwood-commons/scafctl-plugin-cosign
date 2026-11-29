@@ -587,7 +587,7 @@ func tlogEntryURL(rekorURL string, index int64) string {
 
 // getKeychain returns the configured keychain, defaulting to the default keychain.
 func (p *Plugin) getKeychain(ctx context.Context) authn.Keychain {
-	return buildKeychain(ctx, p.registry, p.username, p.password, p.authHandler, p.scope)
+	return buildKeychain(ctx, p.binaryName, p.registry, p.username, p.password, p.authHandler, p.scope)
 }
 
 // remoteOptions returns the standard remote options for registry interactions.
