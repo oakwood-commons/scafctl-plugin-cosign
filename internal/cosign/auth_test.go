@@ -222,8 +222,8 @@ func TestConfigPath_XDGOverride(t *testing.T) {
 func TestLookupRegistryHandler(t *testing.T) {
 	// Create a temp dir with a config.yaml containing customOAuth2 entries.
 	tmpDir := t.TempDir()
-	cldctlDir := filepath.Join(tmpDir, "cldctl")
-	require.NoError(t, os.MkdirAll(cldctlDir, 0o750))
+	scafctlDir := filepath.Join(tmpDir, "scafctl")
+	require.NoError(t, os.MkdirAll(scafctlDir, 0o750))
 
 	configYAML := `auth:
   customOAuth2:
@@ -234,7 +234,7 @@ func TestLookupRegistryHandler(t *testing.T) {
       registry: harbor.example.com
       registryUsername: robot$ci
 `
-	require.NoError(t, os.WriteFile(filepath.Join(cldctlDir, "config.yaml"), []byte(configYAML), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(scafctlDir, "config.yaml"), []byte(configYAML), 0o600))
 
 	// Point configPath to our temp dir.
 	t.Setenv("XDG_CONFIG_HOME", tmpDir)
@@ -273,11 +273,35 @@ func TestLookupRegistryHandler_NoConfig(t *testing.T) {
 
 func TestLookupRegistryHandler_MalformedYAML(t *testing.T) {
 	tmpDir := t.TempDir()
-	cldctlDir := filepath.Join(tmpDir, "cldctl")
-	require.NoError(t, os.MkdirAll(cldctlDir, 0o750))
-	require.NoError(t, os.WriteFile(filepath.Join(cldctlDir, "config.yaml"), []byte("not: [valid: yaml:"), 0o600))
+	scafctlDir := filepath.Join(tmpDir, "scafctl")
+	require.NoError(t, os.MkdirAll(scafctlDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(scafctlDir, "config.yaml"), []byte("not: [valid: yaml:"), 0o600))
 
 	t.Setenv("XDG_CONFIG_HOME", tmpDir)
 	mapping := lookupRegistryHandler("registry.acme.com")
 	assert.Nil(t, mapping)
+}
+
+func TestLoadRegistriesConfig_InvalidOrEmpty(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{name: "malformed json", content: "{not-valid-json"},
+		{name: "empty registries", content: `{"registries":{}}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			scafctlDir := filepath.Join(tmpDir, "scafctl")
+			require.NoError(t, os.MkdirAll(scafctlDir, 0o750))
+			require.NoError(t, os.WriteFile(filepath.Join(scafctlDir, "registries.json"), []byte(tt.content), 0o600))
+
+			t.Setenv("XDG_CONFIG_HOME", tmpDir)
+			cfg, err := loadRegistriesConfig()
+			require.Error(t, err)
+			assert.Nil(t, cfg)
+		})
+	}
 }

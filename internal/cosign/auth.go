@@ -196,7 +196,7 @@ func (k *scafctlKeychain) Resolve(resource authn.Resource) (authn.Authenticator,
 	}
 
 	// Always try the default container auth locations, even if the registry
-	// wasn't in registries.json. Credentials stored by `cldctl catalog login`
+	// wasn't in registries.json. Credentials stored by `scafctl catalog login`
 	// or similar tools may be in these files.
 	for _, path := range scafctlAuthFilePaths() {
 		auth, err := readContainerAuth(path, registry)
@@ -209,24 +209,21 @@ func (k *scafctlKeychain) Resolve(resource authn.Resource) (authn.Authenticator,
 }
 
 // loadRegistriesConfig reads scafctl's registries.json.
-// Checks both scafctl and cldctl config directories.
 func loadRegistriesConfig() (*registriesConfig, error) {
-	for _, app := range []string{"scafctl", "cldctl"} {
-		path := configPath(app, "registries.json")
-		if path == "" {
-			continue
-		}
-		data, err := os.ReadFile(path) //nolint:gosec // path from config, not user input
-		if err != nil {
-			continue
-		}
-		var cfg registriesConfig
-		if err := json.Unmarshal(data, &cfg); err != nil {
-			continue
-		}
-		if len(cfg.Registries) > 0 {
-			return &cfg, nil
-		}
+	path := configPath("scafctl", "registries.json")
+	if path == "" {
+		return nil, fmt.Errorf("no registries config found")
+	}
+	data, err := os.ReadFile(path) //nolint:gosec // path from config, not user input
+	if err != nil {
+		return nil, fmt.Errorf("reading registries config: %w", err)
+	}
+	var cfg registriesConfig
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("parsing registries config: %w", err)
+	}
+	if len(cfg.Registries) > 0 {
+		return &cfg, nil
 	}
 	return nil, fmt.Errorf("no registries config found")
 }
@@ -328,25 +325,23 @@ type customOAuth2Entry struct {
 // whose registry field matches the target. This maps enterprise registries
 // (e.g., registry.acme.com) to their auth handler (e.g., acme-quay).
 func lookupRegistryHandler(registry string) *registryHandlerMapping {
-	for _, app := range []string{"cldctl", "scafctl"} {
-		cfgPath := configPath(app, "config.yaml")
-		if cfgPath == "" {
-			continue
-		}
-		data, err := os.ReadFile(cfgPath) //nolint:gosec // path from config dir, not user input
-		if err != nil {
-			continue
-		}
-		var cfg hostConfig
-		if err := yaml.Unmarshal(data, &cfg); err != nil {
-			continue
-		}
-		for _, entry := range cfg.Auth.CustomOAuth2 {
-			if entry.Registry == registry && entry.Name != "" {
-				return &registryHandlerMapping{
-					Handler:  entry.Name,
-					Username: entry.RegistryUsername,
-				}
+	cfgPath := configPath("scafctl", "config.yaml")
+	if cfgPath == "" {
+		return nil
+	}
+	data, err := os.ReadFile(cfgPath) //nolint:gosec // path from config dir, not user input
+	if err != nil {
+		return nil
+	}
+	var cfg hostConfig
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil
+	}
+	for _, entry := range cfg.Auth.CustomOAuth2 {
+		if entry.Registry == registry && entry.Name != "" {
+			return &registryHandlerMapping{
+				Handler:  entry.Name,
+				Username: entry.RegistryUsername,
 			}
 		}
 	}
@@ -384,9 +379,9 @@ func defaultScopeForHandler(handler string) string {
 
 // buildKeychain constructs a multi-keychain with priority:
 //  1. Explicit credentials from settings (username/password)
-//  2. scafctl/cldctl credential store (per-registry creds from catalog login)
+//  2. scafctl credential store (per-registry creds from catalog login)
 //  3. Default Docker/Podman keychain (~/.docker/config.json)
-//  4. Host auth token via broker (scafctl/cldctl solution context)
+//  4. Host auth token via broker (scafctl solution context)
 //
 // The host broker is last because it returns handler-scoped tokens (e.g.,
 // a GitHub token) that may not match the target registry's account. Per-
@@ -405,13 +400,13 @@ func buildKeychain(ctx context.Context, registryHost, username, password, authHa
 		keychains = append(keychains, newStaticKeychain(registryHost, username, password))
 	}
 
-	// Priority 2: scafctl/cldctl's own credential store.
+	// Priority 2: scafctl's own credential store.
 	keychains = append(keychains, &scafctlKeychain{})
 
 	// Priority 3: Docker/Podman config (~/.docker/config.json).
 	keychains = append(keychains, authn.DefaultKeychain)
 
-	// Priority 4: Host auth token (from scafctl/cldctl solution context).
+	// Priority 4: Host auth token (from scafctl solution context).
 	if ctx != nil {
 		keychains = append(keychains, &hostKeychain{
 			ctx:      ctx,
