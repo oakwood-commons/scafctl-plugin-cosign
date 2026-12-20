@@ -6,8 +6,8 @@ import (
 	"testing"
 
 	ggcRemote "github.com/google/go-containerregistry/pkg/v1/remote"
-	pkgcosign "github.com/sigstore/cosign/v2/pkg/cosign"
-	ociremote "github.com/sigstore/cosign/v2/pkg/oci/remote"
+	pkgcosign "github.com/sigstore/cosign/v3/pkg/cosign"
+	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

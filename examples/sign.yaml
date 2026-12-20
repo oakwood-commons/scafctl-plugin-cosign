@@ -6,17 +6,27 @@
 # `cosign verify --registry-referrers-mode oci-1-1`).
 #
 # Setup:
-#   task release:local VERSION=0.1.0   # in this repo AND scafctl-plugin-oci
+#   scafctl run action build
+#   scafctl build plugin --force --name cosign --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign$(go env GOEXE)"
 #   scafctl plugins install -f examples/sign.yaml
 #
-# Run:
+# Validate / Run:
+#   scafctl validate -f examples/sign.yaml
 #   scafctl run solution -f examples/sign.yaml
 apiVersion: scafctl.io/v1
 kind: Solution
+
 metadata:
   name: cosign-sign-example
   version: 1.0.0
+  displayName: OCI Push and Cosign Sign Example
   description: Push an OCI 1.1 artifact, then sign it by digest.
+  category: examples
+  tags:
+    - example
+    - cosign
+    - oci
+    - signing
 
 bundle:
   plugins:
@@ -63,28 +73,38 @@ spec:
         provider: oci
         inputs:
           operation: push-artifact
-          ref: "{{ .resolvers.target }}"
+          ref:
+            rslvr: target
           artifact_type: "application/vnd.example.thing.v1"
           config_media_type: "application/vnd.example.config.v1+json"
           config_inline: '{"kind":"thing"}'
           annotations:
             org.opencontainers.image.source: "https://github.com/myorg/my-repo"
           artifact_layers:
-            - path: "{{ .resolvers.payloadFile }}"
-              media_type: "application/vnd.example.payload.v1+yaml"
-              annotations:
-                org.opencontainers.image.title: "payload.yaml"
+            expr: |
+              [
+                {
+                  "path": _.payloadFile,
+                  "media_type": "application/vnd.example.payload.v1+yaml",
+                  "annotations": {
+                    "org.opencontainers.image.title": "payload.yaml"
+                  }
+                }
+              ]
 
       sign-artifact:
         description: Sign the pushed artifact's digest and attach a signature referrer
-        needs: [push-artifact]
+        dependsOn:
+          - push-artifact
         provider: cosign
         inputs:
           operation: sign
           # The tag ref is resolved to its digest first; the digest is what
           # gets signed. Pass the resolved digest ref instead if you have it.
-          ref: "{{ .resolvers.target }}"
-          key: "{{ .resolvers.signingKey }}"
+          ref:
+            rslvr: target
+          key:
+            rslvr: signingKey
           # For keyless signing instead, drop key and set:
           #   fulcio_url: https://fulcio.sigstore.dev
           #   rekor_url: https://rekor.sigstore.dev

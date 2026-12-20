@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	cosignopts "github.com/sigstore/cosign/v2/cmd/cosign/cli/options"
-	"github.com/sigstore/cosign/v2/cmd/cosign/cli/verify"
-	pkgcosign "github.com/sigstore/cosign/v2/pkg/cosign"
+	cosignopts "github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
+	"github.com/sigstore/cosign/v3/cmd/cosign/cli/verify"
+	pkgcosign "github.com/sigstore/cosign/v3/pkg/cosign"
 	sgbundle "github.com/sigstore/sigstore-go/pkg/bundle"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	fakekms "github.com/sigstore/sigstore/pkg/signature/kms/fake"
@@ -48,7 +48,7 @@ func verifyBlobWithCosign(t *testing.T, ctx context.Context, blobPath, keyPath, 
 func writeBlobFile(t *testing.T, name, content string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), name)
-	require.NoError(t, os.WriteFile(path, []byte(content), 0600))
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
 	return path
 }
 

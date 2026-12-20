@@ -1,8 +1,8 @@
 # scafctl-plugin-cosign
 
-A scafctl provider plugin for in-process signing with embedded cosign/sigstore libraries. Sign an already-pushed OCI artifact by digest (signature stored as an OCI 1.1 referrer), sign a plain blob with a detached signature (checksum files, tarballs), verify blob signatures against a public key or a pinned keyless identity — without a `cosign` binary, a container runtime, or a statically managed key in CI.
+A scafctl provider plugin for in-process signing with embedded cosign/sigstore libraries. Sign an already-pushed OCI artifact by digest (signature stored as an OCI 1.1 referrer), sign a plain blob with a detached signature (checksum files, tarballs), verify blob signatures against a public key or a pinned keyless identity -- without a `cosign` binary, a container runtime, or a statically managed key in CI.
 
-This plugin covers the **signing half** of a daemonless push-then-sign flow. Pair it with the `oci` provider: `push` / `push-artifact` publishes the content, `cosign` signs the published digest — and `sign-blob` / `verify-blob` cover the non-container release artifacts (signing `SHA256SUMS`, goreleaser-style assets).
+This plugin covers the **signing half** of a daemonless push-then-sign flow. Pair it with the `oci` provider: `push` / `push-artifact` publishes the content, `cosign` signs the published digest -- and `sign-blob` / `verify-blob` cover the non-container release artifacts (signing `SHA256SUMS`, goreleaser-style assets).
 
 ## Names
 
@@ -28,13 +28,14 @@ Signing blobs needs no registry: the credential chain and `registry`-scoped sett
 
 ## Installation
 
-```bash
+~~~bash
 # Install from catalog
 scafctl plugins install cosign
 
 # Or build and install locally
-task release:local VERSION=0.1.0
-```
+scafctl run action build
+scafctl build plugin --force --name cosign --kind provider --version 0.1.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign$(go env GOEXE)"
+~~~
 
 ## Authentication
 
@@ -65,7 +66,7 @@ Signing **pushes** the signature artifact, so the plugin must authenticate to th
 
 Sign the artifact identified by `ref` and attach the signature to its registry.
 
-A digest ref (`repo@sha256:...`) is signed as-is; a tag ref (`repo:tag`) is resolved to its digest first, and the **digest** is what gets signed — the subject manifest is never mutated or re-pushed.
+A digest ref (`repo@sha256:...`) is signed as-is; a tag ref (`repo:tag`) is resolved to its digest first, and the **digest** is what gets signed -- the subject manifest is never mutated or re-pushed.
 
 | Input | Required | Description |
 |-------|----------|-------------|
@@ -74,15 +75,15 @@ A digest ref (`repo@sha256:...`) is signed as-is; a tag ref (`repo:tag`) is reso
 | `keyless` | no | Force keyless (OIDC) signing. Defaults to `true` when `key` is absent; cannot be combined with `key` |
 | `oidc_handler` | no | scafctl auth handler to source the OIDC identity from when no ambient provider is available (see [Keyless identity](#keyless-identity)) |
 | `fulcio_url` | no* | Fulcio CA that issues the ephemeral signing certificate. *Required for keyless |
-| `rekor_url` | no | Transparency-log endpoint. No default is hardcoded — configure your deployment's endpoint |
+| `rekor_url` | no | Transparency-log endpoint. No default is hardcoded -- configure your deployment's endpoint |
 | `tlog_upload` | no | Upload the signature to Rekor. Default: `true` for keyless (verification needs the tlog entry), `true` for key-based when `rekor_url` is given, `false` otherwise |
 | `referrers_mode` | no | `oci-1-1` (default): signature stored as an OCI 1.1 referrer artifact. `legacy`: signature stored under the tag-based `sha256-<digest>.sig` scheme |
 | `annotations` | no | Signature annotations, embedded in the signed payload (map or comma-separated `key=value` string) |
 | `recursive` | no | Also sign the child manifests of a multi-arch index (the index digest is always signed) |
-| `fulcio_insecure_skip_verify` | no | Skip Fulcio's client-side SCT verification — needed for private Fulcio deployments whose CT log keys are not in the public sigstore TUF root |
+| `fulcio_insecure_skip_verify` | no | Skip Fulcio's client-side SCT verification -- needed for private Fulcio deployments whose CT log keys are not in the public sigstore TUF root |
 | `retry` | no | Retry tuning for the signature registry writes. Accepts `true` (defaults), an attempt count, or `{ attempts, backoff, maxBackoff }` |
 
-**Output**: `success`, `ref`, `digest` (signed subject manifest), `mediaType`, `signature_digest` (the signature referrer manifest in `oci-1-1` mode, or the signature image in `legacy` mode), `signed_digests` (all digests signed — subject plus children when `recursive`), `referrers_mode`, and when uploaded `tlog_index` / `tlog_url`, and for keyless `certificate` (the Fulcio-issued PEM).
+**Output**: `success`, `ref`, `digest` (signed subject manifest), `mediaType`, `signature_digest` (the signature referrer manifest in `oci-1-1` mode, or the signature image in `legacy` mode), `signed_digests` (all digests signed -- subject plus children when `recursive`), `referrers_mode`, and when uploaded `tlog_index` / `tlog_url`, and for keyless `certificate` (the Fulcio-issued PEM).
 
 ```bash
 # Key-based: sign the digest an oci provider push just produced
@@ -103,16 +104,16 @@ scafctl run provider cosign operation=sign \
 
 ### Key-based signing
 
-`key` accepts everything cosign's key references support: an encrypted cosign key file (`cosign generate-key-pair` format), `env://VAR` holding a PEM, `k8s://namespace/secret` (secret with `cosign.key`/`cosign.password` data), and KMS references (`gcpkms://`, `awskms://`, `azurekms://`, `hashivault://`). The KMS backends are linked into the plugin binary, so KMS references are resolved by the sigstore libraries **in-process** — no external helper binaries. Any other `scheme://` key reference is rejected with a clear error rather than falling through to sigstore's external-program KMS fallback, keeping the no-shell guarantee. (Hardware tokens (`pkcs11:`) and `gitlab://` references are not supported in this build; `env://` and `http(s)://` references follow sigstore's own loader behavior, including its optional plugin-binary extension probe for those two schemes only.)
+`key` accepts everything cosign's key references support: an encrypted cosign key file (`cosign generate-key-pair` format), `env://VAR` holding a PEM, `k8s://namespace/secret` (secret with `cosign.key`/`cosign.password` data), and KMS references (`gcpkms://`, `awskms://`, `azurekms://`, `hashivault://`). The KMS backends are linked into the plugin binary, so KMS references are resolved by the sigstore libraries **in-process** -- no external helper binaries. Any other `scheme://` key reference is rejected with a clear error rather than falling through to sigstore's external-program KMS fallback, keeping the no-shell guarantee. (Hardware tokens (`pkcs11:`) and `gitlab://` references are not supported in this build; `env://` and `http(s)://` references follow sigstore's own loader behavior, including its optional plugin-binary extension probe for those two schemes only.)
 
-Password-protected keys read their password from the `COSIGN_PASSWORD` environment variable — the plugin never prompts, so CI must not hang on an interactive prompt.
+Password-protected keys read their password from the `COSIGN_PASSWORD` environment variable -- the plugin never prompts, so CI must not hang on an interactive prompt.
 
 ### Keyless identity
 
 Keyless signing signs with an ephemeral key and an OIDC-issued Fulcio certificate, so **no statically managed key** exists at all. Fulcio requires a raw OIDC ID token (audience `sigstore`); the plugin sources one in this order:
 
 1. **Ambient OIDC providers** (no configuration): `SIGSTORE_ID_TOKEN`, GitHub Actions (`ACTIONS_ID_TOKEN_REQUEST_URL`/`_TOKEN` and `id-token: write` permission), SPIFFE workload identity, and the other providers cosign supports.
-2. **`oidc_handler`**: the scafctl host auth broker is asked for a token from that handler and the token is presented to Fulcio. This only works when your Fulcio deployment trusts that handler's token issuer/audience — it is a deployment property, not a guarantee. Until the SDK grows a first-class OIDC identity API (issue #1), ambient providers are the supported path.
+2. **`oidc_handler`**: the scafctl host auth broker is asked for a token from that handler and the token is presented to Fulcio. This only works when your Fulcio deployment trusts that handler's token issuer/audience -- it is a deployment property, not a guarantee. Until the SDK grows a first-class OIDC identity API (issue #1), ambient providers are the supported path.
 
 If neither yields a token, signing fails with an error explaining the options. Keyless additionally requires `fulcio_url`; with the default `tlog_upload: true` it also requires `rekor_url` (keyless verification depends on the tlog entry because the certificate is short-lived).
 
@@ -120,7 +121,7 @@ If neither yields a token, signing fails with an error explaining the options. K
 
 ### `sign-blob`
 
-Sign a plain blob — a checksum file, a tarball, any bytes — and produce a detached signature, mirroring `cosign sign-blob` in-process. The blob comes from exactly one of `path` (a local file, streamed through the signer once; never fully buffered) or `content` (inline). The same signing identities as `sign` apply: key file, `env://`, `k8s://`, KMS, or keyless.
+Sign a plain blob -- a checksum file, a tarball, any bytes -- and produce a detached signature, mirroring `cosign sign-blob` in-process. The blob comes from exactly one of `path` (a local file, streamed through the signer once; never fully buffered) or `content` (inline). The same signing identities as `sign` apply: key file, `env://`, `k8s://`, KMS, or keyless.
 
 | Input | Required | Description |
 |-------|----------|-------------|
@@ -157,7 +158,7 @@ The output verifies with the stock tooling: `cosign verify-blob --key cosign.pub
 
 ### `verify-blob`
 
-Verify a detached blob signature and stop the pipeline on failure — pin-and-assert before publishing. Mirrors `cosign verify-blob` in-process against a public key (key-based) or a certificate + pinned identity/issuer (keyless), optionally with a bundle.
+Verify a detached blob signature and stop the pipeline on failure -- pin-and-assert before publishing. Mirrors `cosign verify-blob` in-process against a public key (key-based) or a certificate + pinned identity/issuer (keyless), optionally with a bundle.
 
 | Input | Required | Description |
 |-------|----------|-------------|
@@ -175,7 +176,7 @@ Verify a detached blob signature and stop the pipeline on failure — pin-and-as
 | `rekor_url` | no | Rekor endpoint for the transparency-log check |
 | `ignore_tlog` | no | Skip the transparency-log check (needed for key-based signatures with no tlog entry) |
 
-**Output**: `success`, `verified: true`, `digest` (`sha256:...` of the blob), `bundle_verified` (offline bundle verification happened). A failed verification returns an **error** — the assert — so the workflow stops.
+**Output**: `success`, `verified: true`, `digest` (`sha256:...` of the blob), `bundle_verified` (offline bundle verification happened). A failed verification returns an **error** -- the assert -- so the workflow stops.
 
 Exactly one of `key`, `certificate`, or `bundle` must provide the trust anchor. Keyless checking (a certificate, or a bundle carrying one) always requires the identity + issuer pair, exactly like cosign.
 
@@ -196,7 +197,7 @@ scafctl run provider cosign operation=verify-blob \
   signature_path=./dist/app.tar.gz.sig
 ```
 
-> **Trust data.** Without explicit trust anchors, keyless verification fetches sigstore's public trust material (Fulcio roots, CT log and Rekor keys) through the TUF client — a network fetch cached under `~/.sigstore` / `~/.cache/sigstore`. For private deployments, pass `ca_roots`/`ca_intermediates`/`certificate_chain` (legacy path) or a `trusted_root` file (sigstore bundle path) instead.
+> **Trust data.** Without explicit trust anchors, keyless verification fetches sigstore's public trust material (Fulcio roots, CT log and Rekor keys) through the TUF client -- a network fetch cached under `~/.sigstore` / `~/.cache/sigstore`. For private deployments, pass `ca_roots`/`ca_intermediates`/`certificate_chain` (legacy path) or a `trusted_root` file (sigstore bundle path) instead.
 
 ### Verification compatibility
 
@@ -211,7 +212,7 @@ cosign verify --registry-referrers-mode oci-1-1 ghcr.io/myorg/myapp@sha256:abc12
 cosign verify --key cosign.pub ghcr.io/myorg/myapp@sha256:abc123...
 ```
 
-Known behavior (matching the cosign CLI): re-signing the same payload with the same key **deduplicates** in `legacy` mode via the signature-tag dupe detector, but `oci-1-1` referrers accumulate on repeat signs — cosign's dupe detector cannot see referrer-stored signatures. Superseded-referrer garbage collection is tracked as a follow-up (issue #4).
+Known behavior (matching the cosign CLI): re-signing the same payload with the same key **deduplicates** in `legacy` mode via the signature-tag dupe detector, but `oci-1-1` referrers accumulate on repeat signs -- cosign's dupe detector cannot see referrer-stored signatures. Superseded-referrer garbage collection is tracked as a follow-up (issue #4).
 
 Blob signatures follow the same interop rule: `sign-blob` output verifies with stock `cosign verify-blob` (signature file, legacy `--bundle`, or `--new-bundle-format` bundle). In-process OCI `verify` is tracked separately (issue #7).
 
@@ -231,8 +232,10 @@ spec:
           path: ./dist/image.tar
 
       sign-image:
+        dependsOn:
+          - push-image
         provider: cosign
-        # The sign action resolves the tag ref to its digest first — the
+        # The sign action resolves the tag ref to its digest first -- the
         # digest is what gets signed, so reusing the push ref is safe.
         inputs:
           operation: sign
@@ -242,54 +245,57 @@ spec:
             org.opencontainers.image.source: https://github.com/myorg/myapp
 ```
 
-See `examples/sign.yaml` for a runnable push-artifact → sign chain.
+See [examples/solution.yaml](examples/solution.yaml) for a minimal runnable OCI digest-signing solution, [examples/sign.yaml](examples/sign.yaml) for a push-artifact -> sign chain, and [examples/sign-blob.yaml](examples/sign-blob.yaml) for checksum file signing.
 
 ## Development
 
-```bash
-task test        # Run tests
-task lint        # Run linter
-task build       # Build binary
-task ci          # Full CI pipeline (lint + test + build)
-task bench       # Run benchmarks
-```
+Tasks are defined in [actions.yaml](actions.yaml) and executed with `scafctl`:
+
+~~~bash
+scafctl run action test          # Run unit tests with -race
+scafctl run action test-cover    # Run tests with atomic coverage
+scafctl run action format-check  # Check gofmt -s formatting
+scafctl run action lint          # Run golangci-lint
+scafctl run action build         # Build dist/scafctl-plugin-cosign
+scafctl run action bench         # Run benchmarks
+scafctl run action clean         # Remove build and coverage artifacts
+scafctl run action ci            # Full local CI pipeline (format-check, lint, test, build)
+~~~
 
 ### Verification interop, tested in-process
 
 AC #1 interoperability is not gated on a `cosign` binary:
 
-- For `sign`, `TestSign_VerifiesWithCosignLibraries_OCI11` (and the legacy-mode twin) signs through the plugin and verifies through cosign's own `VerifyImageSignatures` — the identical code path `cosign verify --registry-referrers-mode oci-1-1` runs, invoked as a library.
-- For `sign-blob` / `verify-blob`, `TestSignBlob_VerifiesWithCosignVerifyBlob` and friends sign through the plugin and verify through cosign's own `VerifyBlobCmd` — the code behind `cosign verify-blob`. KMS-referenced keys are covered the same way through sigstore's in-memory fake KMS (`fakekms://`), over the same registration path the real KMS backends use. The sigstore protobuf-bundle verify path is covered offline too, against sigstore-go's virtual sigstore as the trusted root (`TestVerifyBlob_BundleSigstore_KeyBased`).
+- For `sign`, `TestSign_VerifiesWithCosignLibraries_OCI11` (and the legacy-mode twin) signs through the plugin and verifies through cosign's own `VerifyImageSignatures` -- the identical code path `cosign verify --registry-referrers-mode oci-1-1` runs, invoked as a library.
+- For `sign-blob` / `verify-blob`, `TestSignBlob_VerifiesWithCosignVerifyBlob` and friends sign through the plugin and verify through cosign's own `VerifyBlobCmd` -- the code behind `cosign verify-blob`. KMS-referenced keys are covered the same way through sigstore's in-memory fake KMS (`fakekms://`), over the same registration path the real KMS backends use. The sigstore protobuf-bundle verify path is covered offline too, against sigstore-go's virtual sigstore as the trusted root (`TestVerifyBlob_BundleSigstore_KeyBased`).
 
 The tests run in normal CI on any machine; only the libraries change, never a binary.
 
 ### Live-endpoint tests (env-gated)
 
-Keyless signing against live sigstore endpoints is the only part that needs real infrastructure — for `sign` (`TestSign_Keyless_AmbientToken`), `sign-blob` (`TestSignBlob_Keyless_AmbientToken`), and keyless `verify-blob` (`TestVerifyBlob_Keyless_AmbientToken`):
+Keyless signing against live sigstore endpoints is the only part that needs real infrastructure -- for `sign` (`TestSign_Keyless_AmbientToken`), `sign-blob` (`TestSignBlob_Keyless_AmbientToken`), and keyless `verify-blob` (`TestVerifyBlob_Keyless_AmbientToken`):
 
-```bash
+~~~bash
 COSIGN_TEST_FULCIO_URL=https://fulcio.sigstore.dev \
 COSIGN_TEST_REKOR_URL=https://rekor.sigstore.dev \
 COSIGN_TEST_ID_TOKEN=... go test -run TestSign_Keyless ./...
-```
+~~~
 
 ## Local Testing
 
-```bash
+~~~bash
 # Build and install as a local catalog artifact
-task release:local VERSION=0.1.0
+scafctl run action build
+scafctl build plugin --force --name cosign --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign$(go env GOEXE)"
 
-# Run a sample solution
-scafctl run solution -f examples/sign.yaml
-```
+# Validate and dry-run the bundled example solution
+scafctl validate -f examples/solution.yaml
+scafctl run solution -f examples/solution.yaml --dry-run
+~~~
 
 ## Release
 
-```bash
-task release:tag VERSION=0.1.0
-```
-
-This creates a signed git tag and pushes it. The CI release workflow runs tests, builds binaries for all platforms, publishes the plugin artifact to the catalog, signs the catalog artifact, and refreshes the catalog index.
+Pushing a signed `vX.Y.Z` tag triggers [.github/workflows/release.yaml](.github/workflows/release.yaml), which invokes the shared `oakwood-commons/.github/.github/workflows/plugin-release.yml@v1` workflow using the built-in `GITHUB_TOKEN` (no static PAT required): it runs `-race` tests, builds multi-platform GoReleaser archives with keyless Cosign checksum signing, publishes and signs the OCI catalog artifact, and refreshes and verifies the catalog index.
 
 ## Contributing
 
@@ -297,4 +303,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for guidelines.
 
 ## License
 
-Apache-2.0 — see [LICENSE](LICENSE) for details.
+Apache-2.0 -- see [LICENSE](LICENSE) for details.

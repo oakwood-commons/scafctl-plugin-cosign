@@ -19,27 +19,27 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/sigstore/cosign/v2/cmd/cosign/cli/fulcio"
-	"github.com/sigstore/cosign/v2/cmd/cosign/cli/fulcio/fulcioverifier"
-	cosignopts "github.com/sigstore/cosign/v2/cmd/cosign/cli/options"
-	rekocli "github.com/sigstore/cosign/v2/cmd/cosign/cli/rekor"
-	pkgcosign "github.com/sigstore/cosign/v2/pkg/cosign"
-	cbundle "github.com/sigstore/cosign/v2/pkg/cosign/bundle"
-	cremote "github.com/sigstore/cosign/v2/pkg/cosign/remote"
-	"github.com/sigstore/cosign/v2/pkg/oci"
-	"github.com/sigstore/cosign/v2/pkg/oci/mutate"
-	ociremote "github.com/sigstore/cosign/v2/pkg/oci/remote"
-	"github.com/sigstore/cosign/v2/pkg/oci/static"
-	"github.com/sigstore/cosign/v2/pkg/oci/walk"
-	sigs "github.com/sigstore/cosign/v2/pkg/signature"
+	"github.com/sigstore/cosign/v3/cmd/cosign/cli/fulcio"
+	"github.com/sigstore/cosign/v3/cmd/cosign/cli/fulcio/fulcioverifier"
+	cosignopts "github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
+	rekocli "github.com/sigstore/cosign/v3/cmd/cosign/cli/rekor"
+	pkgcosign "github.com/sigstore/cosign/v3/pkg/cosign"
+	cbundle "github.com/sigstore/cosign/v3/pkg/cosign/bundle"
+	cremote "github.com/sigstore/cosign/v3/pkg/cosign/remote"
+	"github.com/sigstore/cosign/v3/pkg/oci"
+	"github.com/sigstore/cosign/v3/pkg/oci/mutate"
+	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
+	"github.com/sigstore/cosign/v3/pkg/oci/static"
+	"github.com/sigstore/cosign/v3/pkg/oci/walk"
+	sigs "github.com/sigstore/cosign/v3/pkg/signature"
 
 	// Registers the ambient OIDC providers (SIGSTORE_ID_TOKEN, GitHub
 	// Actions, SPIFFE, ...) consulted for keyless signing.
-	_ "github.com/sigstore/cosign/v2/pkg/providers/all"
+	_ "github.com/sigstore/cosign/v3/pkg/providers/all"
 
 	sdkplugin "github.com/oakwood-commons/scafctl-plugin-sdk/plugin"
 	sdkprovider "github.com/oakwood-commons/scafctl-plugin-sdk/provider"
-	"github.com/sigstore/cosign/v2/pkg/providers"
+	"github.com/sigstore/cosign/v3/pkg/providers"
 	"github.com/sigstore/rekor/pkg/generated/client"
 	"github.com/sigstore/rekor/pkg/generated/models"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
@@ -54,8 +54,9 @@ const (
 	// ReferrersModeLegacy stores signatures under sha256-<digest>.sig tags.
 	ReferrersModeLegacy = "legacy"
 
-	// cosignSignatureArtifactType is the artifactType cosign writes on
-	// signature referrer manifests in OCI 1.1 mode.
+	// cosignSignatureArtifactType is the media type cosign sets on
+	// manifest.config.mediaType for OCI 1.1 signature referrers (surfaced by
+	// registries as the referrer descriptor's artifactType).
 	cosignSignatureArtifactType = "application/vnd.dev.cosign.artifact.sig.v1+json"
 )
 

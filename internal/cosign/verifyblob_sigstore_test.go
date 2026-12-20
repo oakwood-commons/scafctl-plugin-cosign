@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	pkgcosign "github.com/sigstore/cosign/v2/pkg/cosign"
+	pkgcosign "github.com/sigstore/cosign/v3/pkg/cosign"
 	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
 	sgroot "github.com/sigstore/sigstore-go/pkg/root"
 	"github.com/sigstore/sigstore-go/pkg/testing/ca"
@@ -175,13 +175,13 @@ func TestSetLegacyVerifyTrust_PoolConstruction(t *testing.T) {
 	// root); ca_roots: the root alone; ca_intermediates: the intermediate.
 	chainBytes, err := cryptoutils.MarshalCertificatesToPEM([]*x509.Certificate{fulcioCA.Intermediates[0], root})
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(chainPEM, chainBytes, 0600))
+	require.NoError(t, os.WriteFile(chainPEM, chainBytes, 0o600))
 	rootBytes, err := cryptoutils.MarshalCertificatesToPEM([]*x509.Certificate{root})
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(rootPEM, rootBytes, 0600))
+	require.NoError(t, os.WriteFile(rootPEM, rootBytes, 0o600))
 	interBytes, err := cryptoutils.MarshalCertificatesToPEM(fulcioCA.Intermediates)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(interPEM, interBytes, 0600))
+	require.NoError(t, os.WriteFile(interPEM, interBytes, 0o600))
 
 	tests := []struct {
 		name       string

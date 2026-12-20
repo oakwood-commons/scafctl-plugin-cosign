@@ -16,7 +16,7 @@ import (
 	_ "github.com/sigstore/sigstore/pkg/signature/kms/gcp"
 	_ "github.com/sigstore/sigstore/pkg/signature/kms/hashivault"
 
-	kubernetes "github.com/sigstore/cosign/v2/pkg/cosign/kubernetes"
+	kubernetes "github.com/sigstore/cosign/v3/pkg/cosign/kubernetes"
 	"github.com/sigstore/sigstore/pkg/signature/kms"
 )
 
