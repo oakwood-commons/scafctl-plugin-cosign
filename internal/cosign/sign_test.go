@@ -21,8 +21,8 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	pkgcosign "github.com/sigstore/cosign/v2/pkg/cosign"
-	ociremote "github.com/sigstore/cosign/v2/pkg/oci/remote"
+	pkgcosign "github.com/sigstore/cosign/v3/pkg/cosign"
+	ociremote "github.com/sigstore/cosign/v3/pkg/oci/remote"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/sigstore/sigstore/pkg/signature"
 	sigpayload "github.com/sigstore/sigstore/pkg/signature/payload"
@@ -51,14 +51,14 @@ func writeTestKey(t *testing.T) *testKey {
 
 	password := "unit-test-password"
 	plainPath := filepath.Join(t.TempDir(), "plain.key")
-	require.NoError(t, os.WriteFile(plainPath, plainPEM, 0600))
+	require.NoError(t, os.WriteFile(plainPath, plainPEM, 0o600))
 
 	// Encrypt into the cosign "ENCRYPTED COSIGN PRIVATE KEY" format.
 	kb, err := pkgcosign.ImportKeyPair(plainPath, func(bool) ([]byte, error) { return []byte(password), nil })
 	require.NoError(t, err)
 
 	keyPath := filepath.Join(t.TempDir(), "cosign.key")
-	require.NoError(t, os.WriteFile(keyPath, kb.PrivateBytes, 0600))
+	require.NoError(t, os.WriteFile(keyPath, kb.PrivateBytes, 0o600))
 
 	sv, err := pkgcosign.LoadPrivateKey(kb.PrivateBytes, []byte(password), nil)
 	require.NoError(t, err)
@@ -178,6 +178,7 @@ func assertSignature(t *testing.T, srv *httptest.Server, repo string, subjectDig
 	payloadDigest := "sha256:" + fmt.Sprintf("%x", sha256.Sum256(expectedPayload))
 
 	var found map[string]any
+	var foundDesc v1.Descriptor
 	for _, r := range m.Manifests {
 		rm := referrerManifest(t, repoRef, r.Digest.String())
 		layers, _ := rm["layers"].([]any)
@@ -187,13 +188,15 @@ func assertSignature(t *testing.T, srv *httptest.Server, repo string, subjectDig
 		l0, _ := layers[0].(map[string]any)
 		if l0["digest"] == payloadDigest {
 			found = rm
+			foundDesc = r
 			break
 		}
 	}
 	require.NotNilf(t, found, "no referrer for %s carries the signature payload %s", subjectDigest, payloadDigest)
 
-	// Referrer shape: cosign signature type, subject set to the signed digest.
-	assert.Equal(t, cosignSignatureArtifactType, found["artifactType"], "referrer artifactType")
+	// Referrer shape: cosign signature type surfaced on the referrers index
+	// descriptor and manifest config.mediaType, with subject set to the signed digest.
+	assert.Equal(t, cosignSignatureArtifactType, foundDesc.ArtifactType, "referrers index artifactType")
 	assert.Equal(t, cosignSignatureArtifactType, nestedMediaType(found, "config"))
 	subject, _ := found["subject"].(map[string]any)
 	require.NotNil(t, subject)
@@ -575,7 +578,7 @@ func benchKey(b *testing.B) string {
 	}
 	password := "bench-password"
 	plainPath := filepath.Join(b.TempDir(), "plain.key")
-	if err := os.WriteFile(plainPath, plainPEM, 0600); err != nil {
+	if err := os.WriteFile(plainPath, plainPEM, 0o600); err != nil {
 		b.Fatal(err)
 	}
 	kb, err := pkgcosign.ImportKeyPair(plainPath, func(bool) ([]byte, error) { return []byte(password), nil })
@@ -583,7 +586,7 @@ func benchKey(b *testing.B) string {
 		b.Fatal(err)
 	}
 	keyPath := filepath.Join(b.TempDir(), "cosign.key")
-	if err := os.WriteFile(keyPath, kb.PrivateBytes, 0600); err != nil {
+	if err := os.WriteFile(keyPath, kb.PrivateBytes, 0o600); err != nil {
 		b.Fatal(err)
 	}
 	b.Setenv("COSIGN_PASSWORD", password)

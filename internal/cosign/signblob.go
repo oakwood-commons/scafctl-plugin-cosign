@@ -16,9 +16,9 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	sdkprovider "github.com/oakwood-commons/scafctl-plugin-sdk/provider"
-	rekocli "github.com/sigstore/cosign/v2/cmd/cosign/cli/rekor"
-	pkgcosign "github.com/sigstore/cosign/v2/pkg/cosign"
-	cbundle "github.com/sigstore/cosign/v2/pkg/cosign/bundle"
+	rekocli "github.com/sigstore/cosign/v3/cmd/cosign/cli/rekor"
+	pkgcosign "github.com/sigstore/cosign/v3/pkg/cosign"
+	cbundle "github.com/sigstore/cosign/v3/pkg/cosign/bundle"
 	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
 	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
 	"github.com/sigstore/rekor/pkg/generated/client"
@@ -112,12 +112,12 @@ func (p *Plugin) executeSignBlob(ctx context.Context, input map[string]any) (*sd
 	b64Sig := base64.StdEncoding.EncodeToString(sig)
 
 	if cfg.outputSignature != "" {
-		if err := os.WriteFile(cfg.outputSignature, []byte(b64Sig), 0600); err != nil {
+		if err := os.WriteFile(cfg.outputSignature, []byte(b64Sig), 0o600); err != nil {
 			return nil, fmt.Errorf("sign-blob: writing signature file %q: %w", cfg.outputSignature, err)
 		}
 	}
 	if cfg.outputCertificate != "" {
-		if err := os.WriteFile(cfg.outputCertificate, sign.cert, 0600); err != nil {
+		if err := os.WriteFile(cfg.outputCertificate, sign.cert, 0o600); err != nil {
 			return nil, fmt.Errorf("sign-blob: writing certificate file %q: %w", cfg.outputCertificate, err)
 		}
 	}
@@ -183,7 +183,7 @@ func (p *Plugin) writeBlobBundle(cfg *signBlobConfig, sign *signer, sig, digest 
 			return fmt.Errorf("sign-blob: marshaling legacy bundle: %w", err)
 		}
 	}
-	if err := os.WriteFile(cfg.bundlePath, contents, 0600); err != nil {
+	if err := os.WriteFile(cfg.bundlePath, contents, 0o600); err != nil {
 		return fmt.Errorf("sign-blob: writing bundle file %q: %w", cfg.bundlePath, err)
 	}
 	return nil

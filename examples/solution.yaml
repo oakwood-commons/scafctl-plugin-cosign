@@ -1,0 +1,69 @@
+# Minimal runnable example exercising the cosign provider plugin.
+#
+# Validate / Dry-run:
+#   scafctl validate -f examples/solution.yaml
+#   scafctl run solution -f examples/solution.yaml --dry-run
+apiVersion: scafctl.io/v1
+kind: Solution
+
+metadata:
+  name: cosign-example
+  version: 1.0.0
+  displayName: Cosign Provider Example
+  description: Minimal example solution demonstrating OCI artifact signing by digest with the cosign provider plugin.
+  category: examples
+  tags:
+    - example
+    - cosign
+    - signing
+    - security
+
+bundle:
+  plugins:
+    - name: cosign
+      kind: provider
+      version: ">=0.1.0"
+
+spec:
+  resolvers:
+    artifactRef:
+      type: string
+      description: OCI artifact digest reference to sign
+      resolve:
+        with:
+          - provider: static
+            inputs:
+              value: ghcr.io/myorg/myapp@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+
+    signingKey:
+      type: string
+      description: Private key reference (file path, env://VAR, k8s://secret, or KMS reference)
+      resolve:
+        with:
+          - provider: static
+            inputs:
+              value: env://COSIGN_SIGNING_KEY
+
+  workflow:
+    actions:
+      sign-artifact:
+        description: Sign the OCI artifact digest and attach an OCI 1.1 signature referrer
+        provider: cosign
+        inputs:
+          operation: sign
+          ref:
+            rslvr: artifactRef
+          key:
+            rslvr: signingKey
+          annotations:
+            org.opencontainers.image.source: https://github.com/myorg/myapp
+
+      report:
+        description: Report the signed signature referrer digest
+        dependsOn:
+          - sign-artifact
+        provider: message
+        inputs:
+          type: success
+          message:
+            expr: '"Signed " + __actions["sign-artifact"].results.digest + " -> " + __actions["sign-artifact"].results.signature_digest'
