@@ -34,7 +34,7 @@ scafctl plugins install cosign
 
 # Or build and install locally
 scafctl run action build
-scafctl build plugin --force --name cosign --kind provider --version 0.1.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign"
+scafctl build plugin --force --name cosign --kind provider --version 0.1.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign$(go env GOEXE)"
 ~~~
 
 ## Authentication
@@ -286,7 +286,7 @@ COSIGN_TEST_ID_TOKEN=... go test -run TestSign_Keyless ./...
 ~~~bash
 # Build and install as a local catalog artifact
 scafctl run action build
-scafctl build plugin --force --name cosign --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign"
+scafctl build plugin --force --name cosign --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign$(go env GOEXE)"
 
 # Validate and dry-run the bundled example solution
 scafctl validate -f examples/solution.yaml

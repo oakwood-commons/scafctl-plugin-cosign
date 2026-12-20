@@ -29,7 +29,7 @@ To test `examples/solution.yaml` against a locally built binary before publishin
 
 ~~~bash
 scafctl run action build
-scafctl build plugin --force --name cosign --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign"
+scafctl build plugin --force --name cosign --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign$(go env GOEXE)"
 scafctl validate -f examples/solution.yaml
 scafctl run solution -f examples/solution.yaml --dry-run
 ~~~

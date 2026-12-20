@@ -24,6 +24,23 @@ bundle:
       version: ">=0.7.1"
 
 spec:
+  resolvers:
+    runtimeInfo:
+      description: Host platform metadata
+      resolve:
+        with:
+          - provider: metadata
+
+    binaryPath:
+      description: Platform-aware plugin binary output path (.exe on Windows)
+      type: string
+      resolve:
+        with:
+          - provider: static
+            inputs:
+              value:
+                expr: '"dist/scafctl-plugin-cosign" + (_.runtimeInfo.os == "windows" ? ".exe" : "")'
+
   workflow:
     env:
       CGO_ENABLED: "0"
@@ -53,7 +70,7 @@ spec:
           createDirs: true
 
       build:
-        description: Build the plugin binary into dist/scafctl-plugin-cosign
+        description: Build the plugin binary into dist/scafctl-plugin-cosign(.exe on Windows)
         explicit: true
         dependsOn:
           - ensure-dist-dir
@@ -62,19 +79,14 @@ spec:
           - "go.mod"
           - "go.sum"
         generates:
-          - "dist/scafctl-plugin-cosign"
+          - "dist/scafctl-plugin-cosign{,.exe}"
         fingerprint:
           scope: files
         provider: exec
         inputs:
           command: go
           args:
-            - build
-            - -ldflags
-            - "-s -w"
-            - -o
-            - dist/scafctl-plugin-cosign
-            - ./cmd/scafctl-plugin-cosign/
+            expr: '["build", "-ldflags", "-s -w", "-o", _.binaryPath, "./cmd/scafctl-plugin-cosign/"]'
           echo: true
 
       test:

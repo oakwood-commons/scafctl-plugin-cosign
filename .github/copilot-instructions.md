@@ -54,7 +54,7 @@ Install a local build into the catalog and validate/run the bundled example solu
 
 ~~~bash
 scafctl run action build
-scafctl build plugin --force --name cosign --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign"
+scafctl build plugin --force --name cosign --kind provider --version 99.0.0 --platform "$(go env GOOS)/$(go env GOARCH)=dist/scafctl-plugin-cosign$(go env GOEXE)"
 scafctl validate -f actions.yaml
 scafctl validate -f examples/solution.yaml
 ~~~
