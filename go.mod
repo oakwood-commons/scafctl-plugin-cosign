@@ -5,9 +5,9 @@ go 1.27.5
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/google/go-containerregistry v0.22.1
-	github.com/google/jsonschema-go v0.4.3
+	github.com/google/jsonschema-go v0.4.4
 	github.com/oakwood-commons/scafctl-plugin-sdk v0.20.0
-	github.com/sigstore/cosign/v3 v3.0.6
+	github.com/sigstore/cosign/v3 v3.1.6
 	github.com/sigstore/protobuf-specs v0.5.3-0.20261112181914-a84bc5ff572a
 	github.com/sigstore/rekor v1.6.6
 	github.com/sigstore/sigstore v1.11.4
