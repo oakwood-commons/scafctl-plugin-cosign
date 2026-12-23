@@ -14,7 +14,6 @@ import (
 	"strings"
 
 	sdkprovider "github.com/oakwood-commons/scafctl-plugin-sdk/provider"
-	fulciocli "github.com/sigstore/cosign/v3/cmd/cosign/cli/fulcio"
 	rekocli "github.com/sigstore/cosign/v3/cmd/cosign/cli/rekor"
 	pkgcosign "github.com/sigstore/cosign/v3/pkg/cosign"
 	cbundle "github.com/sigstore/cosign/v3/pkg/cosign/bundle"
@@ -258,18 +257,12 @@ func setLegacyVerifyTrust(ctx context.Context, co *pkgcosign.CheckOpts, cfg *ver
 			}
 		}
 	default:
-		// Online fetch of the Fulcio roots and intermediates through the
-		// sigstore TUF client: keyless certificates (Ed25519-signed by
-		// Fulcio) cannot be verified without a trust anchor, and none was
-		// given. Mirrors `cosign verify-blob`'s own default branch; cached
-		// under ~/.sigstore / ~/.cache/sigstore after the first fetch.
-		co.RootCerts, err = fulciocli.GetRoots()
+		// Fetch Fulcio roots and intermediates from SIGSTORE_ROOT_FILE or the
+		// sigstore TUF client: keyless certificates cannot be verified without
+		// a trust anchor, and none was passed explicitly.
+		co.RootCerts, co.IntermediateCerts, err = loadFulcioRoots()
 		if err != nil {
-			return fmt.Errorf("verify-blob: getting Fulcio roots (pass ca_roots or certificate_chain for private deployments): %w", err)
-		}
-		co.IntermediateCerts, err = fulciocli.GetIntermediates()
-		if err != nil {
-			return fmt.Errorf("verify-blob: getting Fulcio intermediates: %w", err)
+			return fmt.Errorf("verify-blob: %w (pass ca_roots or certificate_chain for private deployments)", err)
 		}
 	}
 

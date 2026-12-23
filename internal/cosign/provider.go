@@ -15,6 +15,7 @@ import (
 	sdkplugin "github.com/oakwood-commons/scafctl-plugin-sdk/plugin"
 	sdkprovider "github.com/oakwood-commons/scafctl-plugin-sdk/provider"
 	sdkhelper "github.com/oakwood-commons/scafctl-plugin-sdk/provider/schemahelper"
+	sgroot "github.com/sigstore/sigstore-go/pkg/root"
 )
 
 const (
@@ -48,6 +49,8 @@ type Plugin struct {
 	authHandler string
 	scope       string
 	insecure    bool
+	// Optional trusted root override; nil uses the TUF/environment trust store.
+	trustedMaterial sgroot.TrustedMaterial
 }
 
 // Ensure Plugin implements the required interface.
@@ -369,7 +372,7 @@ func buildInputSchema() *jsonschema.Schema {
 				"Also sign the child manifests of a multi-arch index (the index digest is always signed)",
 			),
 			"fulcio_insecure_skip_verify": sdkhelper.BoolProp(
-				"Skip Fulcio's client-side SCT verification. Needed for private Fulcio deployments whose CT log keys are not in the public sigstore TUF root",
+				"Skip client-side Fulcio certificate-chain and SCT verification. Needed for private Fulcio deployments whose CA roots or CT log keys are not configured via TUF or SIGSTORE_ROOT_FILE / SIGSTORE_CT_LOG_PUBLIC_KEY_FILE",
 			),
 			"retry": sdkhelper.AnyProp(
 				"Retry tuning for signature registry writes (sign operation). Accepts true to enable defaults, an integer " +
