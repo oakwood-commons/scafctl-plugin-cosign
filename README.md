@@ -80,7 +80,7 @@ A digest ref (`repo@sha256:...`) is signed as-is; a tag ref (`repo:tag`) is reso
 | `referrers_mode` | no | `oci-1-1` (default): signature stored as an OCI 1.1 referrer artifact. `legacy`: signature stored under the tag-based `sha256-<digest>.sig` scheme |
 | `annotations` | no | Signature annotations, embedded in the signed payload (map or comma-separated `key=value` string) |
 | `recursive` | no | Also sign the child manifests of a multi-arch index (the index digest is always signed) |
-| `fulcio_insecure_skip_verify` | no | Skip Fulcio's client-side SCT verification -- needed for private Fulcio deployments whose CT log keys are not in the public sigstore TUF root |
+| `fulcio_insecure_skip_verify` | no | Skip client-side Fulcio certificate-chain and SCT verification -- needed for private Fulcio deployments whose CA roots or CT log keys are not configured via TUF or `SIGSTORE_ROOT_FILE` / `SIGSTORE_CT_LOG_PUBLIC_KEY_FILE` |
 | `retry` | no | Retry tuning for the signature registry writes. Accepts `true` (defaults), an attempt count, or `{ attempts, backoff, maxBackoff }` |
 
 **Output**: `success`, `ref`, `digest` (signed subject manifest), `mediaType`, `signature_digest` (the signature referrer manifest in `oci-1-1` mode, or the signature image in `legacy` mode), `signed_digests` (all digests signed -- subject plus children when `recursive`), `referrers_mode`, and when uploaded `tlog_index` / `tlog_url`, and for keyless `certificate` (the Fulcio-issued PEM).
@@ -117,7 +117,7 @@ Keyless signing signs with an ephemeral key and an OIDC-issued Fulcio certificat
 
 If neither yields a token, signing fails with an error explaining the options. Keyless additionally requires `fulcio_url`; with the default `tlog_upload: true` it also requires `rekor_url` (keyless verification depends on the tlog entry because the certificate is short-lived).
 
-> **No endpoint is hardcoded.** Public-good URLs (fulcio.sigstore.dev, rekor.sigstore.dev) are used only where you write them. For private sigstore deployments, pass your own endpoints; set `fulcio_insecure_skip_verify: true` if your Fulcio's CT log keys aren't in the public TUF root.
+> **No endpoint is hardcoded.** Public-good URLs (fulcio.sigstore.dev, rekor.sigstore.dev) are used only where you write them. For private sigstore deployments, pass your own endpoints and configure custom trust anchors via `SIGSTORE_ROOT_FILE` and `SIGSTORE_CT_LOG_PUBLIC_KEY_FILE`, or set `fulcio_insecure_skip_verify: true` to skip client-side Fulcio certificate-chain and SCT verification.
 
 ### `sign-blob`
 
@@ -136,7 +136,7 @@ Sign a plain blob -- a checksum file, a tarball, any bytes -- and produce a deta
 | `output_certificate` | no | File to write the Fulcio certificate PEM to (keyless only) |
 | `bundle` | no | File to write a signature bundle to (see `bundle_format`) |
 | `bundle_format` | no | `legacy` (default): cosign's `--bundle` JSON. `sigstore`: the protobuf bundle (`--new-bundle-format`) |
-| `fulcio_insecure_skip_verify` | no | Skip Fulcio's SCT verification (private deployments, same as `sign`) |
+| `fulcio_insecure_skip_verify` | no | Skip client-side Fulcio certificate-chain and SCT verification (private deployments, same as `sign`) |
 
 **Output**: `success`, `digest` (`sha256:...` of the blob), `signature` (base64), `certificate` (PEM, keyless), `signature_path` / `certificate_path` / `bundle_path` / `bundle_format` when files were written, and `tlog_index` / `tlog_url` when uploaded.
 
@@ -273,7 +273,7 @@ The tests run in normal CI on any machine; only the libraries change, never a bi
 
 ### Live-endpoint tests (env-gated)
 
-Keyless signing against live sigstore endpoints is the only part that needs real infrastructure -- for `sign` (`TestSign_Keyless_AmbientToken`), `sign-blob` (`TestSignBlob_Keyless_AmbientToken`), and keyless `verify-blob` (`TestVerifyBlob_Keyless_AmbientToken`):
+In-process Fulcio v2 and Rekor v1 test servers cover keyless `sign`, `sign-blob`, and `verify-blob` (including certificate-chain, expiry, and SCT checks) offline in normal CI (`fulcio_test.go`). Optional integration tests against live sigstore endpoints are env-gated -- for `sign` (`TestSign_Keyless_AmbientToken`), `sign-blob` (`TestSignBlob_Keyless_AmbientToken`), and keyless `verify-blob` (`TestVerifyBlob_Keyless_AmbientToken`):
 
 ~~~bash
 COSIGN_TEST_FULCIO_URL=https://fulcio.sigstore.dev \

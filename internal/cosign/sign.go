@@ -4,27 +4,30 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
-	"github.com/sigstore/cosign/v3/cmd/cosign/cli/fulcio"
-	"github.com/sigstore/cosign/v3/cmd/cosign/cli/fulcio/fulcioverifier"
+	fulciocli "github.com/sigstore/cosign/v3/cmd/cosign/cli/fulcio"
 	cosignopts "github.com/sigstore/cosign/v3/cmd/cosign/cli/options"
-	rekocli "github.com/sigstore/cosign/v3/cmd/cosign/cli/rekor"
 	pkgcosign "github.com/sigstore/cosign/v3/pkg/cosign"
 	cbundle "github.com/sigstore/cosign/v3/pkg/cosign/bundle"
+	cosignenv "github.com/sigstore/cosign/v3/pkg/cosign/env"
 	cremote "github.com/sigstore/cosign/v3/pkg/cosign/remote"
 	"github.com/sigstore/cosign/v3/pkg/oci"
 	"github.com/sigstore/cosign/v3/pkg/oci/mutate"
@@ -40,8 +43,13 @@ import (
 	sdkplugin "github.com/oakwood-commons/scafctl-plugin-sdk/plugin"
 	sdkprovider "github.com/oakwood-commons/scafctl-plugin-sdk/provider"
 	"github.com/sigstore/cosign/v3/pkg/providers"
+	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
+	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
+	protorekor "github.com/sigstore/protobuf-specs/gen/pb-go/rekor/v1"
+	rekorclient "github.com/sigstore/rekor/pkg/client"
 	"github.com/sigstore/rekor/pkg/generated/client"
-	"github.com/sigstore/rekor/pkg/generated/models"
+	sgroot "github.com/sigstore/sigstore-go/pkg/root"
+	sgsign "github.com/sigstore/sigstore-go/pkg/sign"
 	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	"github.com/sigstore/sigstore/pkg/signature"
 	signatureoptions "github.com/sigstore/sigstore/pkg/signature/options"
@@ -166,7 +174,7 @@ func (p *Plugin) executeSign(ctx context.Context, input map[string]any) (*sdkpro
 
 	var rekorClient *client.Rekor
 	if cfg.tlogUpload {
-		rekorClient, err = rekocli.NewClient(cfg.rekorURL)
+		rekorClient, err = newRekorClient(cfg.rekorURL)
 		if err != nil {
 			return nil, fmt.Errorf("creating Rekor client for %q: %w", cfg.rekorURL, err)
 		}
@@ -233,11 +241,8 @@ func (p *Plugin) signOne(ctx context.Context, cfg *signConfig, sign *signer, dig
 	if err != nil {
 		return res, fmt.Errorf("building signature payload: %w", err)
 	}
-	payloadHash := sha256.New()
-	if _, err := payloadHash.Write(payload); err != nil { //nolint:errcheck // sha256 Write never fails
-		return res, err
-	}
-	res.payloadDigest = "sha256:" + hex.EncodeToString(payloadHash.Sum(nil))
+	payloadDigestBytes := sha256.Sum256(payload)
+	res.payloadDigest = "sha256:" + hex.EncodeToString(payloadDigestBytes[:])
 
 	sig, err := sign.sv.SignMessage(bytes.NewReader(payload), signatureoptions.WithContext(ctx))
 	if err != nil {
@@ -254,19 +259,15 @@ func (p *Plugin) signOne(ctx context.Context, cfg *signConfig, sign *signer, dig
 		}
 	}
 	if rekorClient != nil {
-		entry, uerr := p.uploadToRekor(ctx, sign, sig, payloadHash, rekorClient)
+		entry, uerr := p.uploadToRekor(ctx, sign, sig, payloadDigestBytes[:], rekorClient)
 		if uerr != nil {
 			return res, fmt.Errorf("uploading to transparency log: %w", uerr)
 		}
-		if entry != nil && entry.LogIndex != nil {
-			res.tlogIndex = *entry.LogIndex
+		if entry != nil {
+			res.tlogIndex = entry.GetLogIndex()
 			res.tlogSet = true
 		}
-		var b *cbundle.RekorBundle
-		if entry != nil {
-			b = cbundle.EntryToBundle(entry)
-		}
-		if b != nil {
+		if b := rekorBundleFromTLE(entry); b != nil {
 			if ociSig, err = mutate.Signature(ociSig, mutate.WithBundle(b)); err != nil {
 				return res, fmt.Errorf("attaching transparency log bundle: %w", err)
 			}
@@ -299,23 +300,130 @@ func (p *Plugin) signOne(ctx context.Context, cfg *signConfig, sign *signer, dig
 	return res, nil
 }
 
-// uploadToRekor writes the signature to the Rekor transparency log, using
-// the signing certificate (keyless; already PEM from Fulcio) or the public
-// key (key-based) as the identity material, exactly as cosign does. The
-// caller supplies the hash of the signed bytes, so large blobs never need to
-// be held in memory a second time.
-func (p *Plugin) uploadToRekor(ctx context.Context, sign *signer, sig []byte, blobHash hash.Hash, rc *client.Rekor) (*models.LogEntryAnon, error) {
-	var rekorBytes []byte
+// newRekorClient constructs a Rekor v1 client configured with cosign's
+// User-Agent and a single retry for transient transport errors.
+func newRekorClient(rekorURL string) (*client.Rekor, error) {
+	return rekorclient.GetRekorClient(
+		rekorURL,
+		rekorclient.WithUserAgent(cosignopts.UserAgent()),
+		rekorclient.WithRetryCount(1),
+	)
+}
+
+// uploadToRekor writes the signature and SHA-256 payload digest to the Rekor
+// transparency log, using the signing certificate (keyless) or the public key
+// (key-based) as the verification material. The caller supplies the digest of
+// the signed bytes so large blobs never need to be held in memory twice.
+func (p *Plugin) uploadToRekor(ctx context.Context, sign *signer, sig, digest []byte, rc *client.Rekor) (*protorekor.TransparencyLogEntry, error) {
+	var verifierPEM []byte
 	var err error
 	if sign.cert != nil {
-		rekorBytes = sign.cert
+		verifierPEM = sign.cert
 	} else {
-		rekorBytes, err = cryptoutils.MarshalPublicKeyToPEM(sign.sv)
+		pub, perr := sign.sv.PublicKey()
+		if perr != nil {
+			return nil, fmt.Errorf("getting public key: %w", perr)
+		}
+		verifierPEM, err = cryptoutils.MarshalPublicKeyToPEM(pub)
 		if err != nil {
 			return nil, fmt.Errorf("marshaling public key: %w", err)
 		}
 	}
-	return pkgcosign.TLogUpload(ctx, rc, sig, blobHash, rekorBytes)
+
+	pb, err := newProtobufBundle(sign, sig, digest, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	rekor := sgsign.NewRekor(&sgsign.RekorOptions{
+		Client:  rc.Entries,
+		Timeout: 90 * time.Second,
+	})
+	if err := rekor.GetTransparencyLogEntry(ctx, verifierPEM, pb); err != nil {
+		return nil, err
+	}
+	if entries := pb.GetVerificationMaterial().GetTlogEntries(); len(entries) > 0 {
+		return entries[0], nil
+	}
+	return nil, errors.New("transparency log returned no entry")
+}
+
+// newProtobufBundle assembles a Sigstore v0.3 protobuf bundle carrying the
+// Fulcio certificate (keyless) or SHA-256 public-key hint (key-based), optional
+// transparency log entry, and SHA-256 message signature.
+func newProtobufBundle(sign *signer, sig, digest []byte, tle *protorekor.TransparencyLogEntry) (*protobundle.Bundle, error) {
+	vm := &protobundle.VerificationMaterial{}
+	if sign.cert != nil {
+		certs, err := cryptoutils.UnmarshalCertificatesFromPEM(sign.cert)
+		if err != nil {
+			return nil, fmt.Errorf("parsing signing certificate: %w", err)
+		}
+		if len(certs) == 0 {
+			return nil, errors.New("signing certificate is empty")
+		}
+		vm.Content = &protobundle.VerificationMaterial_Certificate{
+			Certificate: &protocommon.X509Certificate{
+				RawBytes: certs[0].Raw,
+			},
+		}
+	} else {
+		pub, err := sign.sv.PublicKey()
+		if err != nil {
+			return nil, fmt.Errorf("getting public key: %w", err)
+		}
+		pkixPub, err := x509.MarshalPKIXPublicKey(pub)
+		if err != nil {
+			return nil, fmt.Errorf("marshaling public key: %w", err)
+		}
+		hashed := sha256.Sum256(pkixPub)
+		vm.Content = &protobundle.VerificationMaterial_PublicKey{
+			PublicKey: &protocommon.PublicKeyIdentifier{
+				Hint: base64.StdEncoding.EncodeToString(hashed[:]),
+			},
+		}
+	}
+	if tle != nil {
+		vm.TlogEntries = []*protorekor.TransparencyLogEntry{tle}
+	}
+
+	return &protobundle.Bundle{
+		MediaType:            cbundle.BundleV03MediaType,
+		VerificationMaterial: vm,
+		Content: &protobundle.Bundle_MessageSignature{
+			MessageSignature: &protocommon.MessageSignature{
+				MessageDigest: &protocommon.HashOutput{
+					Algorithm: protocommon.HashAlgorithm_SHA2_256,
+					Digest:    digest,
+				},
+				Signature: sig,
+			},
+		},
+	}, nil
+}
+
+// rekorBundleFromTLE converts a protobuf TransparencyLogEntry into cosign's
+// legacy RekorBundle annotation format, encoding the canonicalized body as a
+// base64 string as expected by cosign's offline bundle verifier.
+func rekorBundleFromTLE(entry *protorekor.TransparencyLogEntry) *cbundle.RekorBundle {
+	if entry == nil {
+		return nil
+	}
+	var set []byte
+	if ip := entry.GetInclusionPromise(); ip != nil {
+		set = ip.GetSignedEntryTimestamp()
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return &cbundle.RekorBundle{
+		SignedEntryTimestamp: set,
+		Payload: cbundle.RekorPayload{
+			Body:           base64.StdEncoding.EncodeToString(entry.GetCanonicalizedBody()),
+			IntegratedTime: entry.GetIntegratedTime(),
+			LogIndex:       entry.GetLogIndex(),
+			LogID:          hex.EncodeToString(entry.GetLogId().GetKeyId()),
+		},
+	}
 }
 
 // lookupReferrerSignatureDigest finds the signature referrer manifest that
@@ -375,6 +483,72 @@ func containsLayer(rawManifest []byte, payloadDigest string) bool {
 	return false
 }
 
+// ephemeralKeypair adapts an ephemeral ECDSA P-256 key and its SignerVerifier
+// to sigstore-go's Keypair interface for Fulcio certificate requests.
+type ephemeralKeypair struct {
+	privKey *ecdsa.PrivateKey
+	sv      signature.SignerVerifier
+	hint    []byte
+}
+
+func newEphemeralKeypair() (*ephemeralKeypair, error) {
+	privKey, err := pkgcosign.GeneratePrivateKey()
+	if err != nil {
+		return nil, fmt.Errorf("generating ephemeral key: %w", err)
+	}
+	sv, err := signature.LoadECDSASignerVerifier(privKey, crypto.SHA256)
+	if err != nil {
+		return nil, fmt.Errorf("initializing ephemeral signer: %w", err)
+	}
+	pkixPub, err := x509.MarshalPKIXPublicKey(&privKey.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling ephemeral public key: %w", err)
+	}
+	hashed := sha256.Sum256(pkixPub)
+	return &ephemeralKeypair{
+		privKey: privKey,
+		sv:      sv,
+		hint:    []byte(base64.StdEncoding.EncodeToString(hashed[:])),
+	}, nil
+}
+
+func (k *ephemeralKeypair) GetHashAlgorithm() protocommon.HashAlgorithm {
+	return protocommon.HashAlgorithm_SHA2_256
+}
+
+func (k *ephemeralKeypair) GetSigningAlgorithm() protocommon.PublicKeyDetails {
+	return protocommon.PublicKeyDetails_PKIX_ECDSA_P256_SHA_256
+}
+
+func (k *ephemeralKeypair) GetHint() []byte {
+	return k.hint
+}
+
+func (k *ephemeralKeypair) GetKeyAlgorithm() string {
+	return "ECDSA"
+}
+
+func (k *ephemeralKeypair) GetPublicKey() crypto.PublicKey {
+	return &k.privKey.PublicKey
+}
+
+func (k *ephemeralKeypair) GetPublicKeyPem() (string, error) {
+	pemBytes, err := cryptoutils.MarshalPublicKeyToPEM(&k.privKey.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	return string(pemBytes), nil
+}
+
+func (k *ephemeralKeypair) SignData(ctx context.Context, data []byte) ([]byte, []byte, error) {
+	digest := sha256.Sum256(data)
+	sig, err := k.sv.SignMessage(bytes.NewReader(data), signatureoptions.WithContext(ctx))
+	if err != nil {
+		return nil, nil, err
+	}
+	return sig, digest[:], nil
+}
+
 // buildSigner constructs the signing identity: a key from the key reference,
 // or an ephemeral key certified by Fulcio for keyless signing.
 func (p *Plugin) buildSigner(ctx context.Context, id *signIdentity) (*signer, error) {
@@ -391,31 +565,178 @@ func (p *Plugin) buildSigner(ctx context.Context, id *signIdentity) (*signer, er
 		return nil, fmt.Errorf("getting OIDC identity: %w", err)
 	}
 
-	privKey, err := pkgcosign.GeneratePrivateKey()
+	kp, err := newEphemeralKeypair()
 	if err != nil {
-		return nil, fmt.Errorf("generating ephemeral key: %w", err)
-	}
-	sv, err := signature.LoadECDSASignerVerifier(privKey, crypto.SHA256)
-	if err != nil {
-		return nil, fmt.Errorf("initializing ephemeral signer: %w", err)
+		return nil, err
 	}
 
-	ko := cosignopts.KeyOpts{
-		FulcioURL:                id.fulcioURL,
-		IDToken:                  idToken,
-		SkipConfirmation:         true,
-		InsecureSkipFulcioVerify: id.skipFulcioVerify,
-	}
-	var fs *fulcio.Signer
-	if id.skipFulcioVerify {
-		fs, err = fulcio.NewSigner(ctx, ko, sv)
-	} else {
-		fs, err = fulcioverifier.NewSigner(ctx, ko, sv)
-	}
+	baseURL, err := validateFulcioURL(id.fulcioURL)
 	if err != nil {
 		return nil, fmt.Errorf("getting certificate from Fulcio: %w", err)
 	}
-	return &signer{sv: fs, cert: fs.Cert, chain: fs.Chain}, nil
+
+	fulcioProvider := sgsign.NewFulcio(&sgsign.FulcioOptions{
+		BaseURL:   baseURL,
+		Timeout:   30 * time.Second,
+		Retries:   1,
+		UserAgent: cosignopts.UserAgent(),
+	})
+	certDER, err := fulcioProvider.GetCertificate(ctx, kp, &sgsign.CertificateProviderOptions{
+		IDToken: idToken,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("getting certificate from Fulcio: %w", err)
+	}
+
+	leafCert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return nil, fmt.Errorf("getting certificate from Fulcio: parsing leaf certificate: %w", err)
+	}
+	if err := cryptoutils.EqualKeys(leafCert.PublicKey, kp.GetPublicKey()); err != nil {
+		return nil, fmt.Errorf("getting certificate from Fulcio: certificate public key does not match ephemeral key: %w", err)
+	}
+
+	certPEM, err := cryptoutils.MarshalCertificateToPEM(leafCert)
+	if err != nil {
+		return nil, fmt.Errorf("getting certificate from Fulcio: marshaling certificate: %w", err)
+	}
+
+	var chainPEM []byte
+	if !id.skipFulcioVerify {
+		chain, err := verifyFulcioCertificate(ctx, leafCert, p.trustedMaterial)
+		if err != nil {
+			return nil, fmt.Errorf("getting certificate from Fulcio: %w", err)
+		}
+		if len(chain) > 1 {
+			chainPEM, err = cryptoutils.MarshalCertificatesToPEM(chain[1:])
+			if err != nil {
+				return nil, fmt.Errorf("getting certificate from Fulcio: marshaling certificate chain: %w", err)
+			}
+		}
+	}
+
+	return &signer{sv: kp.sv, cert: certPEM, chain: chainPEM}, nil
+}
+
+// validateFulcioURL checks that fulcioURL parses as an http(s) endpoint with a
+// non-empty host and strips trailing slashes before API path concatenation.
+func validateFulcioURL(fulcioURL string) (string, error) {
+	parsed, err := url.Parse(fulcioURL)
+	if err != nil {
+		return "", fmt.Errorf("invalid fulcio_url %q: %w", fulcioURL, err)
+	}
+	if (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+		return "", fmt.Errorf("invalid fulcio_url %q: scheme must be http or https with a non-empty host", fulcioURL)
+	}
+	return strings.TrimRight(fulcioURL, "/"), nil
+}
+
+// verifyFulcioCertificate verifies that leafCert chains to a trusted Fulcio CA
+// with code-signing EKU, is currently within its validity window, and carries a
+// valid embedded Signed Certificate Timestamp (SCT) signed by a trusted CT log.
+// It prefers sigstore-go's TUF trusted_root.json unless custom root or CT log
+// environment overrides are active, falling back to cosign's legacy TUF targets
+// when trusted_root.json is unavailable on a custom mirror.
+func verifyFulcioCertificate(ctx context.Context, leafCert *x509.Certificate, tm sgroot.TrustedMaterial) ([]*x509.Certificate, error) {
+	certCopy := *leafCert
+	now := time.Now()
+	if tm != nil {
+		_, chain, err := pkgcosign.ValidateAndUnpackCertWithIntermediates(&certCopy, &pkgcosign.CheckOpts{
+			TrustedMaterial: tm,
+		}, nil)
+		if err != nil {
+			return nil, fmt.Errorf("verifying Fulcio certificate: %w", err)
+		}
+		if err := pkgcosign.CheckExpiry(&certCopy, chain[1:], now); err != nil {
+			return nil, fmt.Errorf("verifying Fulcio certificate expiry: %w", err)
+		}
+		return chain, nil
+	}
+
+	hasCustomEnv := cosignenv.Getenv(cosignenv.VariableSigstoreRootFile) != "" ||
+		cosignenv.Getenv(cosignenv.VariableSigstoreCTLogPublicKeyFile) != ""
+	if !hasCustomEnv {
+		liveTM, err := pkgcosign.TrustedRoot()
+		if err == nil {
+			_, chain, verr := pkgcosign.ValidateAndUnpackCertWithIntermediates(&certCopy, &pkgcosign.CheckOpts{
+				TrustedMaterial: liveTM,
+			}, nil)
+			if verr != nil {
+				return nil, fmt.Errorf("verifying Fulcio certificate: %w", verr)
+			}
+			if err := pkgcosign.CheckExpiry(&certCopy, chain[1:], now); err != nil {
+				return nil, fmt.Errorf("verifying Fulcio certificate expiry: %w", err)
+			}
+			return chain, nil
+		}
+	}
+
+	roots, intermediates, err := loadFulcioRoots()
+	if err != nil {
+		return nil, err
+	}
+	ctLogPubs, err := pkgcosign.GetCTLogPubs(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("getting CTFE public keys: %w", err)
+	}
+	co := &pkgcosign.CheckOpts{
+		RootCerts:         roots,
+		IntermediateCerts: intermediates,
+		CTLogPubKeys:      ctLogPubs,
+	}
+	_, chain, err := pkgcosign.ValidateAndUnpackCertWithIntermediates(&certCopy, co, intermediates)
+	if err != nil {
+		return nil, fmt.Errorf("verifying Fulcio certificate: %w", err)
+	}
+	if err := pkgcosign.CheckExpiry(&certCopy, chain[1:], now); err != nil {
+		return nil, fmt.Errorf("verifying Fulcio certificate expiry: %w", err)
+	}
+	return chain, nil
+}
+
+// loadFulcioRoots returns the Fulcio root and intermediate certificate pools.
+// When SIGSTORE_ROOT_FILE is set it reads and parses that PEM file directly on
+// each call so long-lived plugin servers and tests do not freeze a single path
+// behind cosign's process-wide sync.Once; otherwise it uses cosign's TUF pools.
+func loadFulcioRoots() (*x509.CertPool, *x509.CertPool, error) {
+	if rootFile := cosignenv.Getenv(cosignenv.VariableSigstoreRootFile); rootFile != "" {
+		raw, err := os.ReadFile(filepath.Clean(rootFile)) //nolint:gosec // operator-configured SIGSTORE_ROOT_FILE trust root
+		if err != nil {
+			return nil, nil, fmt.Errorf("getting Fulcio roots: reading %q: %w", rootFile, err)
+		}
+		certs, err := cryptoutils.UnmarshalCertificatesFromPEM(raw)
+		if err != nil {
+			return nil, nil, fmt.Errorf("getting Fulcio roots: parsing %q: %w", rootFile, err)
+		}
+		rootPool := x509.NewCertPool()
+		var intermediatePool *x509.CertPool
+		hasRoot := false
+		for _, c := range certs {
+			if bytes.Equal(c.RawSubject, c.RawIssuer) {
+				rootPool.AddCert(c)
+				hasRoot = true
+			} else {
+				if intermediatePool == nil {
+					intermediatePool = x509.NewCertPool()
+				}
+				intermediatePool.AddCert(c)
+			}
+		}
+		if !hasRoot {
+			return nil, nil, fmt.Errorf("getting Fulcio roots: no self-signed root certificate found in %q", rootFile)
+		}
+		return rootPool, intermediatePool, nil
+	}
+
+	roots, err := fulciocli.GetRoots()
+	if err != nil {
+		return nil, nil, fmt.Errorf("getting Fulcio roots: %w", err)
+	}
+	intermediates, err := fulciocli.GetIntermediates()
+	if err != nil {
+		return nil, nil, fmt.Errorf("getting Fulcio intermediates: %w", err)
+	}
+	return roots, intermediates, nil
 }
 
 // oidcToken sources an OIDC identity token for keyless signing. Ambient

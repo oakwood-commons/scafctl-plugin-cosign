@@ -3,7 +3,6 @@ package cosign
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -16,14 +15,9 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	sdkprovider "github.com/oakwood-commons/scafctl-plugin-sdk/provider"
-	rekocli "github.com/sigstore/cosign/v3/cmd/cosign/cli/rekor"
 	pkgcosign "github.com/sigstore/cosign/v3/pkg/cosign"
-	cbundle "github.com/sigstore/cosign/v3/pkg/cosign/bundle"
-	protobundle "github.com/sigstore/protobuf-specs/gen/pb-go/bundle/v1"
-	protocommon "github.com/sigstore/protobuf-specs/gen/pb-go/common/v1"
+	protorekor "github.com/sigstore/protobuf-specs/gen/pb-go/rekor/v1"
 	"github.com/sigstore/rekor/pkg/generated/client"
-	"github.com/sigstore/rekor/pkg/generated/models"
-	"github.com/sigstore/sigstore/pkg/cryptoutils"
 	signatureoptions "github.com/sigstore/sigstore/pkg/signature/options"
 )
 
@@ -96,14 +90,14 @@ func (p *Plugin) executeSignBlob(ctx context.Context, input map[string]any) (*sd
 
 	var rekorClient *client.Rekor
 	if cfg.tlogUpload {
-		rekorClient, err = rekocli.NewClient(cfg.rekorURL)
+		rekorClient, err = newRekorClient(cfg.rekorURL)
 		if err != nil {
 			return nil, fmt.Errorf("creating Rekor client for %q: %w", cfg.rekorURL, err)
 		}
 	}
-	var entry *models.LogEntryAnon
+	var entry *protorekor.TransparencyLogEntry
 	if rekorClient != nil {
-		entry, err = p.uploadToRekor(ctx, sign, sig, blobHash, rekorClient)
+		entry, err = p.uploadToRekor(ctx, sign, sig, digest, rekorClient)
 		if err != nil {
 			return nil, fmt.Errorf("uploading to transparency log: %w", err)
 		}
@@ -148,9 +142,9 @@ func (p *Plugin) executeSignBlob(ctx context.Context, input map[string]any) (*sd
 	if sign.cert != nil {
 		data["certificate"] = string(sign.cert)
 	}
-	if entry != nil && entry.LogIndex != nil {
-		data["tlog_index"] = *entry.LogIndex
-		data["tlog_url"] = tlogEntryURL(cfg.rekorURL, *entry.LogIndex)
+	if entry != nil {
+		data["tlog_index"] = entry.GetLogIndex()
+		data["tlog_url"] = tlogEntryURL(cfg.rekorURL, entry.GetLogIndex())
 	}
 
 	return &sdkprovider.Output{Data: data}, nil
@@ -158,11 +152,11 @@ func (p *Plugin) executeSignBlob(ctx context.Context, input map[string]any) (*sd
 
 // writeBlobBundle writes the detached-signature bundle to the configured
 // path in the configured format.
-func (p *Plugin) writeBlobBundle(cfg *signBlobConfig, sign *signer, sig, digest []byte, entry *models.LogEntryAnon) error {
+func (p *Plugin) writeBlobBundle(cfg *signBlobConfig, sign *signer, sig, digest []byte, entry *protorekor.TransparencyLogEntry) error {
 	var contents []byte
 	var err error
 	if cfg.bundleFormat == BundleFormatSigstore {
-		bundle, berr := p.buildSigstoreBundle(sign, sig, digest, entry)
+		bundle, berr := newProtobufBundle(sign, sig, digest, entry)
 		if berr != nil {
 			return berr
 		}
@@ -176,7 +170,7 @@ func (p *Plugin) writeBlobBundle(cfg *signBlobConfig, sign *signer, sig, digest 
 			lsp.Cert = base64.StdEncoding.EncodeToString(sign.cert)
 		}
 		if entry != nil {
-			lsp.Bundle = cbundle.EntryToBundle(entry)
+			lsp.Bundle = rekorBundleFromTLE(entry)
 		}
 		contents, err = json.Marshal(lsp)
 		if err != nil {
@@ -187,52 +181,6 @@ func (p *Plugin) writeBlobBundle(cfg *signBlobConfig, sign *signer, sig, digest 
 		return fmt.Errorf("sign-blob: writing bundle file %q: %w", cfg.bundlePath, err)
 	}
 	return nil
-}
-
-// buildSigstoreBundle assembles the sigstore protobuf bundle exactly as
-// cosign's sign-blob --new-bundle-format does: the Fulcio certificate
-// (keyless) or a SHA-256 hint of the public key (key-based) as verification
-// material, and the message signature with the blob digest.
-func (p *Plugin) buildSigstoreBundle(sign *signer, sig, digest []byte, entry *models.LogEntryAnon) (*protobundle.Bundle, error) {
-	var hint string
-	var rawCert []byte
-
-	if sign.cert != nil {
-		certs, err := cryptoutils.UnmarshalCertificatesFromPEM(sign.cert)
-		if err != nil {
-			return nil, fmt.Errorf("parsing signing certificate: %w", err)
-		}
-		if len(certs) == 0 {
-			return nil, fmt.Errorf("signing certificate is empty")
-		}
-		rawCert = certs[0].Raw
-	} else {
-		pub, err := sign.sv.PublicKey()
-		if err != nil {
-			return nil, fmt.Errorf("getting public key: %w", err)
-		}
-		pkixPub, err := x509.MarshalPKIXPublicKey(pub)
-		if err != nil {
-			return nil, fmt.Errorf("marshaling public key: %w", err)
-		}
-		hashed := sha256.Sum256(pkixPub)
-		hint = base64.StdEncoding.EncodeToString(hashed[:])
-	}
-
-	bundle, err := cbundle.MakeProtobufBundle(hint, rawCert, entry, nil)
-	if err != nil {
-		return nil, fmt.Errorf("building sigstore bundle: %w", err)
-	}
-	bundle.Content = &protobundle.Bundle_MessageSignature{
-		MessageSignature: &protocommon.MessageSignature{
-			MessageDigest: &protocommon.HashOutput{
-				Algorithm: protocommon.HashAlgorithm_SHA2_256,
-				Digest:    digest,
-			},
-			Signature: sig,
-		},
-	}
-	return bundle, nil
 }
 
 // parseSignBlobConfig resolves and validates the sign-blob inputs. It
