@@ -656,14 +656,25 @@ func TestSignBlob_Keyless_BundlesVerifyEndToEnd(t *testing.T) {
 func TestSign_Keyless_CustomEnvTrustRoots(t *testing.T) {
 	ctx := context.Background()
 
-	// Exercise two independent CA/CT-log stacks sequentially so SIGSTORE_ROOT_FILE
-	// and SIGSTORE_CT_LOG_PUBLIC_KEY_FILE are proven to reload per call rather
-	// than freezing behind a process-wide sync.Once.
-	for i := range 2 {
+	// Exercise independent CA/CT-log stacks sequentially so SIGSTORE_ROOT_FILE
+	// and SIGSTORE_CT_LOG_PUBLIC_KEY_FILE reload per call and accept response-
+	// supplied intermediates when SIGSTORE_ROOT_FILE holds only a root CA or a
+	// rotated intermediate CA.
+	for i := range 3 {
 		stack := newTestSigstoreStack(t, testFulcioBehavior{})
 		p := &Plugin{}
 
-		chainBytes, err := cryptoutils.MarshalCertificatesToPEM([]*x509.Certificate{stack.rootCert, stack.interCert})
+		var rootCerts []*x509.Certificate
+		switch i {
+		case 0:
+			rootCerts = []*x509.Certificate{stack.rootCert, stack.interCert}
+		case 1:
+			rootCerts = []*x509.Certificate{stack.rootCert}
+		default:
+			rotatedStack := newTestSigstoreStack(t, testFulcioBehavior{})
+			rootCerts = []*x509.Certificate{stack.rootCert, rotatedStack.interCert}
+		}
+		chainBytes, err := cryptoutils.MarshalCertificatesToPEM(rootCerts)
 		require.NoError(t, err)
 		rootFile := writeBlobFile(t, fmt.Sprintf("fulcio-roots-%d.pem", i), string(chainBytes))
 
@@ -845,4 +856,148 @@ func TestRekorBundleFromTLE_EdgeCases(t *testing.T) {
 	assert.Equal(t, int64(1700000000), rb.Payload.IntegratedTime)
 	assert.Equal(t, "deadbeef", rb.Payload.LogID)
 	assert.Equal(t, base64.StdEncoding.EncodeToString([]byte(`{"kind":"hashedrekord"}`)), rb.Payload.Body)
+}
+
+func TestSign_Keyless_SkipVerifyPreservesFulcioChain(t *testing.T) {
+	stack := newTestSigstoreStack(t, testFulcioBehavior{omitSCT: true})
+	srv, regPlugin := setupRegistry(t)
+	// Leave trustedMaterial unset on regPlugin to mirror a private Fulcio
+	// deployment where client-side Fulcio verification is skipped.
+	regPlugin.trustedMaterial = nil
+
+	ctx := context.Background()
+	t.Setenv("SIGSTORE_ID_TOKEN", stack.idToken(t))
+
+	s, err := regPlugin.buildSigner(ctx, &signIdentity{
+		keyless:          true,
+		fulcioURL:        stack.fulcioSrv.URL,
+		skipFulcioVerify: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(s.Close)
+
+	require.NotEmpty(t, s.chain, "chainPEM must be populated when fulcio_insecure_skip_verify is true")
+	chainCerts, err := cryptoutils.UnmarshalCertificatesFromPEM(s.chain)
+	require.NoError(t, err)
+	require.Len(t, chainCerts, 2)
+	assert.True(t, chainCerts[0].Equal(stack.interCert), "first chain certificate must be the Fulcio intermediate")
+	assert.True(t, chainCerts[1].Equal(stack.rootCert), "second chain certificate must be the Fulcio root")
+
+	digest := pushRandomImage(t, srv, "myorg/private-fulcio:v1")
+	data := sign(t, ctx, regPlugin, map[string]any{
+		"operation":                   OpSign,
+		"ref":                         registryRef(srv, "myorg/private-fulcio:v1"),
+		"fulcio_url":                  stack.fulcioSrv.URL,
+		"tlog_upload":                 false,
+		"fulcio_insecure_skip_verify": true,
+	})
+	assert.Equal(t, true, data["success"])
+
+	// Verify the published OCI signature using ONLY the private root CA (no
+	// intermediates pre-loaded), proving cosign's verifier reconstructs the
+	// intermediate pool from the attached signature chain.
+	privateRoots := x509.NewCertPool()
+	privateRoots.AddCert(stack.rootCert)
+	digestRef := mustParseDigestRef(t, srv, "myorg/private-fulcio", digest)
+	co := &pkgcosign.CheckOpts{
+		RootCerts:         privateRoots,
+		IgnoreSCT:         true,
+		IgnoreTlog:        true,
+		ClaimVerifier:     pkgcosign.SimpleClaimVerifier,
+		ExperimentalOCI11: true,
+		Identities: []pkgcosign.Identity{{
+			Issuer:  stack.issuer,
+			Subject: stack.subject,
+		}},
+		RegistryClientOpts: []ociremote.Option{
+			ociremote.WithRemoteOptions(ggcRemote.WithContext(ctx)),
+		},
+	}
+	sigs, _, err := pkgcosign.VerifyImageSignatures(ctx, digestRef, co)
+	require.NoError(t, err)
+	require.Len(t, sigs, 1)
+}
+
+func TestParseFulcioChainCerts(t *testing.T) {
+	t.Parallel()
+
+	stack := newTestSigstoreStack(t, testFulcioBehavior{omitSCT: true})
+	rootPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: stack.rootCert.Raw}))
+	interPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: stack.interCert.Raw}))
+
+	// Issue a distinct leaf cert signed by interCert for unit parsing.
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(777),
+		Subject:      pkix.Name{CommonName: "leaf"},
+		NotBefore:    time.Now().Add(-time.Minute),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, stack.interCert, &leafKey.PublicKey, stack.interKey)
+	require.NoError(t, err)
+	leafPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}))
+
+	tests := []struct {
+		name      string
+		body      string
+		wantCount int
+		wantErr   string
+	}{
+		{
+			name:      "empty body returns nil",
+			body:      "",
+			wantCount: 0,
+		},
+		{
+			name:      "embedded sct chain preserves intermediate and root",
+			body:      fmt.Sprintf(`{"signedCertificateEmbeddedSct":{"chain":{"certificates":[%q,%q,%q]}}}`, leafPEM, interPEM, rootPEM),
+			wantCount: 2,
+		},
+		{
+			name:      "detached sct chain preserves intermediate and root",
+			body:      fmt.Sprintf(`{"signedCertificateDetachedSct":{"chain":{"certificates":[%q,%q,%q]}}}`, leafPEM, interPEM, rootPEM),
+			wantCount: 2,
+		},
+		{
+			name:      "concatenated pem blocks in single element preserves chain",
+			body:      fmt.Sprintf(`{"signedCertificateEmbeddedSct":{"chain":{"certificates":[%q]}}}`, leafPEM+"\n"+interPEM+"\n"+rootPEM),
+			wantCount: 2,
+		},
+		{
+			name:      "leaf only returns nil chain",
+			body:      fmt.Sprintf(`{"signedCertificateEmbeddedSct":{"chain":{"certificates":[%q]}}}`, leafPEM),
+			wantCount: 0,
+		},
+		{
+			name:    "invalid json returns error",
+			body:    `{not-json`,
+			wantErr: "decoding Fulcio response",
+		},
+		{
+			name:    "non-pem trailing chain entry returns error",
+			body:    fmt.Sprintf(`{"signedCertificateEmbeddedSct":{"chain":{"certificates":[%q,"not-a-pem"]}}}`, leafPEM),
+			wantErr: "decoding Fulcio certificate chain PEM",
+		},
+		{
+			name: "unexpected pem block type returns error",
+			body: fmt.Sprintf(`{"signedCertificateEmbeddedSct":{"chain":{"certificates":[%q,%q]}}}`,
+				leafPEM, string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: []byte("abc")}))),
+			wantErr: "unexpected PEM block type",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			got, perr := parseFulcioChainCerts([]byte(tt.body))
+			if tt.wantErr != "" {
+				require.Error(t, perr)
+				assert.Contains(t, perr.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, perr)
+			assert.Len(t, got, tt.wantCount)
+		})
+	}
 }

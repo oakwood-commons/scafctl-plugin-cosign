@@ -10,13 +10,17 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -575,10 +579,12 @@ func (p *Plugin) buildSigner(ctx context.Context, id *signIdentity) (*signer, er
 		return nil, fmt.Errorf("getting certificate from Fulcio: %w", err)
 	}
 
+	chainTransport := &fulcioChainTransport{}
 	fulcioProvider := sgsign.NewFulcio(&sgsign.FulcioOptions{
 		BaseURL:   baseURL,
 		Timeout:   30 * time.Second,
 		Retries:   1,
+		Transport: chainTransport,
 		UserAgent: cosignopts.UserAgent(),
 	})
 	certDER, err := fulcioProvider.GetCertificate(ctx, kp, &sgsign.CertificateProviderOptions{
@@ -601,9 +607,20 @@ func (p *Plugin) buildSigner(ctx context.Context, id *signIdentity) (*signer, er
 		return nil, fmt.Errorf("getting certificate from Fulcio: marshaling certificate: %w", err)
 	}
 
+	respChain, err := parseFulcioChainCerts(chainTransport.responseBody())
+	if err != nil {
+		return nil, fmt.Errorf("getting certificate from Fulcio: %w", err)
+	}
 	var chainPEM []byte
-	if !id.skipFulcioVerify {
-		chain, err := verifyFulcioCertificate(ctx, leafCert, p.trustedMaterial)
+	if id.skipFulcioVerify {
+		if len(respChain) > 0 {
+			chainPEM, err = cryptoutils.MarshalCertificatesToPEM(respChain)
+			if err != nil {
+				return nil, fmt.Errorf("getting certificate from Fulcio: marshaling certificate chain: %w", err)
+			}
+		}
+	} else {
+		chain, err := verifyFulcioCertificate(ctx, leafCert, respChain, p.trustedMaterial)
 		if err != nil {
 			return nil, fmt.Errorf("getting certificate from Fulcio: %w", err)
 		}
@@ -616,6 +633,96 @@ func (p *Plugin) buildSigner(ctx context.Context, id *signIdentity) (*signer, er
 	}
 
 	return &signer{sv: kp.sv, cert: certPEM, chain: chainPEM}, nil
+}
+
+const maxFulcioResponseBytes = 1 << 20
+
+// fulcioChainTransport wraps http.DefaultTransport so buildSigner can extract
+// the intermediate/root certificate chain from Fulcio's /api/v2/signingCert
+// response alongside sigstore-go's leaf-only GetCertificate call.
+type fulcioChainTransport struct {
+	mu   sync.Mutex
+	body []byte
+}
+
+func (t *fulcioChainTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil || resp.StatusCode != http.StatusOK || resp.Body == nil {
+		return resp, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxFulcioResponseBytes))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil, readErr
+	}
+	t.mu.Lock()
+	t.body = raw
+	t.mu.Unlock()
+	resp.Body = io.NopCloser(bytes.NewReader(raw))
+	return resp, nil
+}
+
+func (t *fulcioChainTransport) responseBody() []byte {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.body
+}
+
+// parseFulcioChainCerts extracts all certificates following the leaf
+// certificate from a Fulcio /api/v2/signingCert JSON response body.
+func parseFulcioChainCerts(raw []byte) ([]*x509.Certificate, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var resp struct {
+		SignedCertificateEmbeddedSct struct {
+			Chain struct {
+				Certificates []string `json:"certificates"`
+			} `json:"chain"`
+		} `json:"signedCertificateEmbeddedSct"`
+		SignedCertificateDetachedSct struct {
+			Chain struct {
+				Certificates []string `json:"certificates"`
+			} `json:"chain"`
+		} `json:"signedCertificateDetachedSct"`
+	}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("decoding Fulcio response: %w", err)
+	}
+
+	var rawCerts []string
+	switch {
+	case len(resp.SignedCertificateEmbeddedSct.Chain.Certificates) > 0:
+		rawCerts = resp.SignedCertificateEmbeddedSct.Chain.Certificates
+	case len(resp.SignedCertificateDetachedSct.Chain.Certificates) > 0:
+		rawCerts = resp.SignedCertificateDetachedSct.Chain.Certificates
+	default:
+		return nil, nil
+	}
+
+	var certs []*x509.Certificate
+	for _, entry := range rawCerts {
+		rest := []byte(entry)
+		for len(bytes.TrimSpace(rest)) > 0 {
+			var block *pem.Block
+			block, rest = pem.Decode(rest)
+			if block == nil {
+				return nil, errors.New("decoding Fulcio certificate chain PEM")
+			}
+			if block.Type != "CERTIFICATE" {
+				return nil, fmt.Errorf("unexpected PEM block type %q in Fulcio certificate chain", block.Type)
+			}
+			cert, err := x509.ParseCertificate(block.Bytes)
+			if err != nil {
+				return nil, fmt.Errorf("parsing Fulcio chain certificate: %w", err)
+			}
+			certs = append(certs, cert)
+		}
+	}
+	if len(certs) <= 1 {
+		return nil, nil
+	}
+	return certs[1:], nil
 }
 
 // validateFulcioURL checks that fulcioURL parses as an http(s) endpoint with a
@@ -637,7 +744,7 @@ func validateFulcioURL(fulcioURL string) (string, error) {
 // It prefers sigstore-go's TUF trusted_root.json unless custom root or CT log
 // environment overrides are active, falling back to cosign's legacy TUF targets
 // when trusted_root.json is unavailable on a custom mirror.
-func verifyFulcioCertificate(ctx context.Context, leafCert *x509.Certificate, tm sgroot.TrustedMaterial) ([]*x509.Certificate, error) {
+func verifyFulcioCertificate(ctx context.Context, leafCert *x509.Certificate, respChain []*x509.Certificate, tm sgroot.TrustedMaterial) ([]*x509.Certificate, error) {
 	certCopy := *leafCert
 	now := time.Now()
 	if tm != nil {
@@ -674,6 +781,24 @@ func verifyFulcioCertificate(ctx context.Context, leafCert *x509.Certificate, tm
 	roots, intermediates, err := loadFulcioRoots()
 	if err != nil {
 		return nil, err
+	}
+	if len(respChain) > 0 {
+		var merged *x509.CertPool
+		for _, c := range respChain {
+			if !bytes.Equal(c.RawSubject, c.RawIssuer) {
+				if merged == nil {
+					if intermediates != nil {
+						merged = intermediates.Clone()
+					} else {
+						merged = x509.NewCertPool()
+					}
+				}
+				merged.AddCert(c)
+			}
+		}
+		if merged != nil {
+			intermediates = merged
+		}
 	}
 	ctLogPubs, err := pkgcosign.GetCTLogPubs(ctx)
 	if err != nil {
